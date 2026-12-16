@@ -32,6 +32,28 @@ import threading
 import traceback
 import warnings
 
+# ── [0-1. 덧붙인 패키지 폴더 ext (261216b)] ─────────────────────────────
+# exe 에는 빌드 때 묶은 패키지만 들어 있다(domiman.spec). ⟳ 업데이트는 이 파일만 바꾸므로
+# 그 밖의 패키지·DLL 은 실행 파일 옆 **ext 폴더**에 두면 재빌드 없이 쓸 수 있다.
+#   설치본  = C:\Program Files\domiman\ext   (설치 프로그램이 빌드 PC 의 ext\ 를 그대로 깐다)
+#   스크립트 = domiman.py 옆 ext
+#  - 순수 파이썬 패키지는 폴더째, 컴파일된 것(.pyd)은 exe 의 파이썬과 같은 판(cp314·win_amd64)이어야 한다.
+#    `pip install --target ext --python-version 3.14 --only-binary=:all: <패키지>` 로 받으면 된다.
+#  - sys.path **맨 뒤**에 붙인다 → 묶인 패키지를 덮지 않는다(같은 이름이면 묶인 것이 이긴다).
+#  - ext 에만 있는 패키지는 최상위가 아니라 쓰는 자리에서 try/import 한다 — 없는 PC 에서도 시작은 되게.
+#  - DLL 은 그대로 두면 된다(LoadLibrary 검색 경로에 넣는다).
+#  - 폴더가 없으면(대부분의 PC) 아무 일도 하지 않는다.
+EXT_DIR = os.path.join(os.path.dirname(sys.executable) if getattr(sys, "frozen", False)
+                       else os.path.dirname(os.path.abspath(__file__)), "ext")
+_EXT_DLL_HANDLE = None
+if os.path.isdir(EXT_DIR):
+    if EXT_DIR not in sys.path:
+        sys.path.append(EXT_DIR)
+    try:
+        _EXT_DLL_HANDLE = os.add_dll_directory(EXT_DIR)
+    except (AttributeError, OSError):
+        pass
+
 import tkinter as tk
 from tkinter import font as tkfont
 
@@ -644,8 +666,9 @@ def send_report(code):
 # 통째로 교체하면 된다(실행 중인 exe 자체는 덮어쓸 수 없는 Windows 제약을
 # 이렇게 피한다). frozen 상태에서 재시작은 exe(launcher) 자신을 다시 띄우는
 # 것으로 충분 — 재시작된 launcher가 방금 교체된 새 domiman.py를 다시 읽는다.
+# 261216e = 261216d 에서 가상 마우스(Interception)만 뺀 판 — 클릭은 전부 예전 소프트웨어 클릭(그 코드는 브랜치 domiman-261216d 에 보관).
 # ============================================================
-APP_VERSION = "261101b"
+APP_VERSION = "261216e"
 UPDATE_REPO = "cheongbaek/domiman"
 UPDATE_BRANCH = "main"
 UPDATE_RAW_BASE = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{UPDATE_BRANCH}"
@@ -752,26 +775,43 @@ REGION_TANK_QTY = Rg(825, 989, 130, 36, "hud")   # 살림망 수량 'cur/max'
 REGION_MIN_TIME = Rg(940, 916, 72, 34, "hud")    # 최소 획득 시간 'n초'
 REGION_MAX_TIME = Rg(1035, 916, 80, 34, "hud")   # 최대 획득 시간 'n초' (만료 교차 확인용)
 TANK_COLLECT_MARGIN = 5                 # 회수 조건: cur >= max - 5 (가득차기 5칸 전)
+# 판독 실패 대비 자동 회수(261216c — 감시 모드 `_watch_loop`): 창 최소화 등으로 살림망을 못 읽어도
+# **마지막 판독 성공** 기준으로 (회수 조건 − 그때 수량) × 최소 획득 시간 뒤에 회수 루틴을 돌린다.
+# 예) 최소 30초, 71/320 → 회수 조건 315개까지 244마리 × 30초 = 7320초 뒤. 그 사이 한 번이라도
+# 다시 읽히면 그 예정은 버리고 새 값으로 간다(사용자 확정). 회수가 '완료 확인'에 실패하면 아래
+# 간격으로 다시 시도한다(5분 → 10분 → 20분 → 30분 … — 클릭이 끝없이 되풀이되지 않게).
+ESTIMATE_RETRY_SEC = 300
+ESTIMATE_RETRY_MAX = 1800
 
 # --- 미끼 자동 교체 ---
 REGION_NO_BAIT = Rg(890, 499, 142, 36)      # '미끼가 부족합니다' 팝업
 COORD_BAIT_LIST_BTN = Pt(903, 913, "hud")   # 보유 미끼 리스트 열기(직접 진입, 실측)
-# 다음/이전 페이지 화살표. **1291 -> 1296으로 옮겼다(260925b 실측):** 실제
-# 삼각형 중심은 화면중앙 기준 dx=+335.5(=FHD 1295.5)인데 옛 값은 +331이라
-# 22px짜리 버튼의 **왼쪽 꼭짓점 가장자리**에 걸쳤다(들어가긴 해서 동작은 했다).
-# 이전(◀)은 지금 쓰지 않지만 실측으로 확정된 값이라 같이 남긴다.
-COORD_BAIT_NEXT_BTN = Pt(1296, 565)
-COORD_BAIT_PREV_BTN = Pt(620, 565)
-REGION_BAIT_NAMES = Rg(640, 483, 640, 202)  # 카드 이름 바 8칸(2행x4열)
-# 실측 격자는 완전히 규칙적이다(열 간격 163, 행 간격 156.5 — 260925b, 5해상도).
-# 옛 값은 손으로 잰 것이라 최대 6px 흔들렸는데(1행 4열), 버튼이 60x23이라
-# 그래도 안쪽이었다. 규칙값으로 정리해 여유를 늘려 둔다.
+# **261216d — 2026-12-16 게임 업데이트로 보유 미끼 창이 바뀌었다(실측, 서버 PC FHD 전체화면):**
+# 창 위쪽에 '등록된 미끼' 10칸 줄이 새로 붙어 '보유 미끼' 칸이 **아래로 96~97px** 내려갔고, 카드마다
+# 버튼이 '사용하기'·'등록하기' **둘**이 되어 '사용하기'가 왼쪽(x −31)으로 갔다. 픽셀로 잰 값:
+#   이름 바 134x18 중심 x 716/879/1042/1205 · y 599/756   (옛 715.. · 503/660)
+#   '사용하기' 60x23 중심 x 683/846/1009/1172 · y 639.5/796.5 (열 간격 163, 행 간격 157)
+#   다음 ▶ 삼각형 x 1288~1308 · y 648~675 / 이전 ◀ 은 화면 가운데 기준 좌우 대칭(613~633, 1쪽에선 흐림)
+# 창 전체가 화면 가운데라 계열은 예전처럼 popup. **보유 낚싯대 창은 그대로**라 아래 ROD_* 로 갈라 뒀다.
+# (옛 값 — ▶ (1296,565) · ◀ (620,565) · 이름 영역 (640,483,640,202) — 은 지금 ROD_* 와 같다.)
+COORD_BAIT_NEXT_BTN = Pt(1296, 662)
+COORD_BAIT_PREV_BTN = Pt(624, 662)          # 지금 경로에서는 안 쓴다(앞으로만 넘김)
+REGION_BAIT_NAMES = Rg(640, 579, 640, 202)  # 카드 이름 바 8칸(2행x4열) — 수량 줄('7333 개')도 들어오나 패턴에 안 걸린다
 BAIT_USE_BTNS = [
-    [Pt(714, 542), Pt(877, 542), Pt(1040, 542), Pt(1203, 542)],
-    [Pt(714, 699), Pt(877, 699), Pt(1040, 699), Pt(1203, 699)],
+    [Pt(683, 640), Pt(846, 640), Pt(1009, 640), Pt(1172, 640)],
+    [Pt(683, 797), Pt(846, 797), Pt(1009, 797), Pt(1172, 797)],
 ]
-BAIT_COL_X = (715, 878, 1041, 1204)
-BAIT_NAME_ROW_Y = (503, 660)
+BAIT_COL_X = (716, 879, 1042, 1205)
+BAIT_NAME_ROW_Y = (599, 756)
+# 대상 미끼(261216d — 사용자: "코드 적용은 '갯지렁이' 키워드 포함"): 이름에 **'갯지렁이'** 가 든 미끼.
+# 2026-12-16 보유 목록(4쪽 27종)에서 걸리는 것: 1쪽 '갯지렁이 훈제 구이'(먹이 — 아래 EXCLUDE 로 뺀다) ·
+# 3쪽 1행2열 **황금 갯지렁이** · 3쪽 2행2열 다이아 갯지렁이 · 4쪽 1행1열 VIP 갯지렁이. 판독은 늘
+# '개지렇미'(갯→개, 이→미) — 그래서 첫 갈래는 '갯'의 실측 오인식(개/켓/것/캠/캣/컷)을 그대로 받는다.
+# '지'는 '기'로도 깨진다(QHD 배율 흉내에서 VIP 갯지렁이 → '개기렇이').
+# 쪽을 앞에서부터 훑어 **처음 걸린 쪽**에서 고르고, 한 쪽에 여럿이면 PREFER(황금)부터 → 지금 목록이면
+# 황금 → (황금이 떨어지면) 다이아 → VIP 순. 뒤 세 갈래는 예전 '황금 갯지렁이' 패턴 그대로(꼬리가 깨져도 받게).
+#
+# --- 아래는 예전(260822c~261101b) '황금 갯지렁이' 전용 패턴의 기록 ---
 # '황금 갯지렁이'를 찾는 패턴. **'갯'을 믿지 않는다(260822c 실측):** 같은 칸을
 # 전처리 5가지로 읽어 보니 '갯'이 **한 번도 맞지 않았다** —
 #   팔금개지렇미 · 활금개지렇미 · 왕금켓지렇이 · 왕금것지렇이 · 활금캠지렇미
@@ -794,10 +834,16 @@ BAIT_NAME_ROW_Y = (503, 660)
 # 같은 이유로 `금.{0,2}`처럼 사이를 2글자까지 벌리는 것도 되돌리지 말 것 —
 # '레볼루션 지렁이'가 '허금루선지렇미'로 읽혀 걸린다(사이를 1글자로 조이면
 # 목표 적중은 그대로면서 이 오검출이 사라진다).
-BAIT_TARGET_PATTERN = (r"[금급].?지[렁렇령런랑]"
+#
+# 261216d: 위 경고대로 '갯지렁'을 넣으면 훈제 구이가 1쪽에서 먼저 걸린다 — 그래서 넣되 **같은 칸에
+# '훈제'·'구이' 꼴이 읽히면 그 칸을 버린다**(EXCLUDE, 실측 판독 '개지렇미문제구미'·'개지렇미눈제구미').
+# 칸 단위로 버리는 이유: 이름이 상자 둘로 갈려 읽혀도('개지렇미' + '문제구미') 빠져나가지 않게.
+BAIT_PREFER_PATTERN = (r"[금급].?지[렁렇령런랑]"
                        r"|[금급][캠켓것개캣컷][지찌]"
                        r"|[활왕항팔창황][금급]")
-BAIT_MAX_PAGE_MOVES = 4
+BAIT_TARGET_PATTERN = r"[갯개켓것캠캣컷][지찌기][렁렇령런랑]|" + BAIT_PREFER_PATTERN
+BAIT_EXCLUDE_PATTERN = r"[훈문눈운분][제재]|[제재][구국][이미]"
+BAIT_MAX_PAGE_MOVES = 4     # 지금 목록은 4쪽(3번 넘김) — 마지막 쪽에서 ▶ 는 흐려져 눌러도 그대로다
 
 # --- 낚싯대 자동 교체 ---
 COORD_ROD_LIST_BTN = Pt(814, 917, "hud")    # 보유 낚싯대 리스트 열기(직접 진입, 실측)
@@ -818,6 +864,19 @@ ROD_TARGET_PATTERN = (r"스타"
                       r"|[장잠][미며]"
                       r"|[매메미민][직적졕]"
                       r"|[푸무꾸][른튼름슨촌릎]")
+# 보유 낚싯대 창 — 2026-12-16 업데이트 뒤에도 **예전 배치 그대로**(실측: 이름 y≈501, '사용하기' (714,542) 하나).
+# 예전엔 미끼 창과 그리드가 같아 BAIT_* 를 같이 썼는데, 미끼 창이 바뀌어 갈라 뒀다(261216d). 값은 260925b 실측 그대로.
+REGION_ROD_NAMES = Rg(640, 483, 640, 202)
+ROD_USE_BTNS = [
+    [Pt(714, 542), Pt(877, 542), Pt(1040, 542), Pt(1203, 542)],
+    [Pt(714, 699), Pt(877, 699), Pt(1040, 699), Pt(1203, 699)],
+]
+ROD_COL_X = (715, 878, 1041, 1204)
+ROD_NAME_ROW_Y = (503, 660)
+
+# 카드 창 배치 묶음 — (이름 영역, 열 x, 행 y, '사용하기' 좌표). `_find_cards_by_pattern`·`_use_card` 가 받는다.
+BAIT_CARDS = (REGION_BAIT_NAMES, BAIT_COL_X, BAIT_NAME_ROW_Y, BAIT_USE_BTNS)
+ROD_CARDS = (REGION_ROD_NAMES, ROD_COL_X, ROD_NAME_ROW_Y, ROD_USE_BTNS)
 
 # --- 접속 끊김 감지 ---
 # ⚠️ **다른 해상도에서 실제로 찍어 보지 못한 유일한 영역이다(260925c).**
@@ -2078,6 +2137,22 @@ def _tank_needs_collect(qty):
     return cur >= mx - TANK_COLLECT_MARGIN
 
 
+def _est_base(qty, minsec):
+    """판독 실패 대비 자동 회수의 기준점(261216c): 지금 시각 + 그때의 (cur, mx) + 최소 획득 시간."""
+    return {"t": time.monotonic(), "wall": time.time(),
+            "cur": int(qty[0]), "mx": int(qty[1]), "minsec": minsec}
+
+
+def _fmt_dur(sec):
+    """초 → '2시간 2분 0초' 꼴."""
+    sec = max(0, int(round(sec)))
+    h, r = divmod(sec, 3600)
+    m, s = divmod(r, 60)
+    if h:
+        return f"{h}시간 {m}분 {s}초"
+    return f"{m}분 {s}초" if m else f"{s}초"
+
+
 def _parse_gain_sec(txt):
     """'n초' 판독 문자열에서 초를 뽑는다. 값이 안 되면 None."""
     m = re.search(r'(\d+)', txt or "")
@@ -2256,9 +2331,13 @@ def _fishing_state_from_text(txt):
     return None
 
 
-def _find_cards_by_pattern(pattern):
-    """보유 미끼/낚싯대 창(그리드 동일)에서 이름 매칭 카드 탐색.
-    [(row, col, 이름), ...] 좌상단 순. 없으면 [].
+def _find_cards_by_pattern(pattern, cards, exclude=None, prefer=None):
+    """보유 미끼/낚싯대 창에서 이름 매칭 카드 탐색.
+    [(row, col, 이름), ...] 좌상단 순(칸마다 하나). 없으면 [].
+
+    261216d: 미끼 창이 바뀌어 두 창의 그리드가 갈렸다 — 배치를 `cards`(BAIT_CARDS / ROD_CARDS)로 받는다.
+    `exclude` 에 걸리는 글자가 읽힌 칸은 버린다(같은 칸의 다른 상자가 pattern 에 걸려도).
+    `prefer` 에 걸리는 칸을 앞으로 보낸다(나머지 순서는 그대로).
 
     **크롭 배율로 나눠야 한다(260909a, 실제 증상으로 고침 — 되돌리지 말 것):**
     `_watch_grab_region`은 260815c부터 1080p로 축소한 프레임이 아니라 **WGC
@@ -2271,43 +2350,49 @@ def _find_cards_by_pattern(pattern):
       · **1행도 열이 밀린다** — 3열이 4열로 잡혀 옆 칸의 '사용하기'를 누른다.
     FHD(배율 1.0)에서는 결과가 예전과 글자 그대로 같아, 검증된 좌표는 그대로
     유효하다. 라이브 검증: 보정 전 3/3 미발견 -> 보정 후 3/3 정확."""
-    x0, y0, rw, rh = REGION_BAIT_NAMES
+    region, col_xs, row_ys, _btns = cards
+    x0, y0, rw, rh = region
     for _ in range(2):
-        img = _watch_grab_region(REGION_BAIT_NAMES)
+        img = _watch_grab_region(region)
         results = reader.readtext(img) if img is not None else []
         ch, cw = img.shape[:2] if img is not None else (rh, rw)
-        found = []
+        hits, banned = {}, set()
         for box, text, _conf in results:
             ntext = text.replace(" ", "")
-            if not re.search(pattern, ntext):
-                continue
             cx = x0 + (sum(p[0] for p in box) / 4.0) * rw / float(cw)
             cy = y0 + (sum(p[1] for p in box) / 4.0) * rh / float(ch)
-            row = min(range(len(BAIT_NAME_ROW_Y)), key=lambda r: abs(cy - BAIT_NAME_ROW_Y[r]))
-            col = min(range(len(BAIT_COL_X)), key=lambda c: abs(cx - BAIT_COL_X[c]))
-            if abs(cy - BAIT_NAME_ROW_Y[row]) > 30:
+            row = min(range(len(row_ys)), key=lambda r: abs(cy - row_ys[r]))
+            col = min(range(len(col_xs)), key=lambda c: abs(cx - col_xs[c]))
+            if abs(cy - row_ys[row]) > 30:
                 continue
-            found.append((row, col, ntext))
+            if exclude and re.search(exclude, ntext):
+                banned.add((row, col))
+                continue
+            if re.search(pattern, ntext):
+                hits.setdefault((row, col), ntext)
+        found = sorted((r, c, t) for (r, c), t in hits.items() if (r, c) not in banned)
         if found:
-            return sorted(found)
+            if prefer:
+                found.sort(key=lambda f: 0 if re.search(prefer, f[2]) else 1)   # 안정 정렬 — 나머지 순서 유지
+            return found
         if results:
             return []
         abort_sleep(0.5)
     return []
 
 
-def _use_card(row, col):
+def _use_card(row, col, cards):
     """'사용하기' 클릭 -> ESC 2번(리스트 창 + 밑에 깔린 팝업). '낚시 시작'은
     누르지 않는다 — 누르기 전에 뭔가 더 확인할 게 있는 쪽(낚싯대 교체)이
-    이 단계까지만 쓴다."""
-    click_real(BAIT_USE_BTNS[row][col])
+    이 단계까지만 쓴다. `cards` = BAIT_CARDS / ROD_CARDS(261216d — 두 창 배치가 갈렸다)."""
+    click_real(cards[3][row][col])
     press_esc(delay=0.5)
     press_esc(delay=0.5)
 
 
-def _use_card_and_restart(row, col):
+def _use_card_and_restart(row, col, cards):
     """'사용하기' 클릭 -> ESC 2번(리스트 창 + 밑에 깔린 팝업) -> '낚시 시작'."""
-    _use_card(row, col)
+    _use_card(row, col, cards)
     click_real(COORD_FISHING_BTN)
 
 
@@ -2343,7 +2428,8 @@ def run_bait_swap_routine():
 
     found = None
     for page in range(BAIT_MAX_PAGE_MOVES + 1):
-        cards = _find_cards_by_pattern(BAIT_TARGET_PATTERN)
+        cards = _find_cards_by_pattern(BAIT_TARGET_PATTERN, BAIT_CARDS,
+                                       exclude=BAIT_EXCLUDE_PATTERN, prefer=BAIT_PREFER_PATTERN)
         if cards:
             row, col, ntext = cards[0]
             print(f" -> [미끼 감지] '{ntext}' -> {page + 1}페이지 {row + 1}행 {col + 1}열")
@@ -2358,7 +2444,7 @@ def run_bait_swap_routine():
         print(" -> [감지 실패] 좌상단 미끼를 대신 사용합니다.")
         found = (0, 0)
 
-    _use_card_and_restart(*found)
+    _use_card_and_restart(*found, BAIT_CARDS)
     send_report("x,b" if fallback else "y,b")
     print("=== [미끼 교체 완료] 낚시를 재개합니다 ===")
     set_status("fishing")
@@ -2431,16 +2517,16 @@ def run_rod_swap_routine(reason="사유 미기재"):
     press_esc(delay=0.5)
     click_real(COORD_ROD_LIST_BTN)
 
-    cards = _find_cards_by_pattern(ROD_TARGET_PATTERN)
+    cards = _find_cards_by_pattern(ROD_TARGET_PATTERN, ROD_CARDS)
     if cards:
         row, col, ntext = random.choice(cards)
         print(f" -> [낚싯대 감지] {len(cards)}개 매칭, '{ntext}' 선택 ({row + 1}행 {col + 1}열)")
-        _use_card(row, col)
+        _use_card(row, col, ROD_CARDS)
         send_report("y,r")
         print("=== [낚싯대 교체 완료] 살림망을 확인합니다 ===")
     else:
         print(" -> [감지 실패] 좌상단 낚싯대를 대신 사용합니다.")
-        _use_card(0, 0)
+        _use_card(0, 0, ROD_CARDS)
         send_report("x,r")
         print("=== [낚싯대 교체(폴백)] 살림망을 확인합니다 ===")
 
@@ -2457,14 +2543,17 @@ def run_fishing_routine(skip_cancel=False):
     건너뛰고 바로 '살림망 확인'으로 직행한다. 낚싯대 교체 직후처럼 부르는 쪽이
     이미 ESC로 화면을 정리했고 낚시가 멈춰 있는 것이 확실한 경우에 쓴다 —
     닫을 창이 없는데 연타할 이유가 없고, 취소할 게 없는 상태에서 같은 좌표를
-    누르면 오히려 낚시가 새로 시작돼 버리는 함정도 피한다."""
+    누르면 오히려 낚시가 새로 시작돼 버리는 함정도 피한다.
+
+    반환(261216c): 완료 확인('살림망' 글자)에 성공했으면 True, 아니면 False(게임 창 없음 포함).
+    감시 모드의 판독 실패 대비 자동 회수가 '비웠는가'를 이것으로 안다. 다른 호출부는 쓰지 않는다."""
     print("\n=== 낚시 수거 루틴 시작 ===")
     set_status("collect")
 
     if not bring_game_to_front(GAME_KEYWORD):
         set_status("nowindow")
         print("[경고] 게임 창을 찾지 못했습니다. 루틴을 건너뜁니다.")
-        return
+        return False
 
     send_report("s")
 
@@ -2550,6 +2639,7 @@ def run_fishing_routine(skip_cancel=False):
         print(f"=== 루틴 완료 [{result_str}] ===")
         send_report("g" if verify_success else "f")
         set_status("fishing")
+        return verify_success
     finally:
         if capture_started:
             game_capture.stop()
@@ -2608,6 +2698,12 @@ class FishingWorker(threading.Thread):
         same_qty = None
         same_count = 0
         misread_warned = False    # 같은 오인식 상태의 로그 반복 억제
+        # 판독 실패 대비 자동 회수(261216c, 상수 머리말 ESTIMATE_RETRY_SEC 참고)
+        est = None                # 기준점 = 마지막 판독 성공(또는 완료 확인된 회수 → 0마리) — _est_base
+        est_minsec = None         # 마지막으로 제대로 읽은 최소 획득 시간('1초' = 만료 신호는 뺀다)
+        est_retry_at = None       # 자동 회수가 완료 확인에 실패했을 때 다음 시도(monotonic)
+        est_retry_gap = ESTIMATE_RETRY_SEC
+        est_noted = False         # 이번 실패 구간의 예정 안내를 찍었는가
 
         while not self.stop_event.is_set():
             _ensure_watch_capture()
@@ -2639,12 +2735,19 @@ class FishingWorker(threading.Thread):
 
             if minsec is not None:
                 last_interval = float(minsec)
+                if minsec > 1:
+                    est_minsec = minsec
             interval = max(3.0, last_interval)
 
             now = time.strftime('%H:%M:%S')
             if qty is not None:
                 fail_streak = 0
                 set_status("fishing")
+                # 다시 읽혔다 → 판독 실패 중에 잡아 둔 자동 회수 예정은 무효, 이 값이 새 기준
+                if est_noted and est is not None and (est_minsec or est.get("minsec")):
+                    print(f"[{now}] 살림망 판독 성공({qty[0]}/{qty[1]}) — 예정했던 자동 회수를 취소합니다")
+                est = _est_base(qty, est_minsec)
+                est_retry_at, est_retry_gap, est_noted = None, ESTIMATE_RETRY_SEC, False
 
                 if qty == same_qty:
                     same_count += 1
@@ -2704,7 +2807,10 @@ class FishingWorker(threading.Thread):
                 if _tank_needs_collect(qty):
                     print(" -> [회수 조건 충족] 회수 루틴을 실행합니다.")
                     _stop_watch_capture()
-                    run_fishing_routine()
+                    if run_fishing_routine():
+                        # 비웠다 — 뒤이어 판독이 끊겨도 0마리부터 센다. 완료 확인에 실패했으면
+                        # 기준은 가득 찬 그대로라, 그 뒤 판독이 끊기면 곧바로 자동 회수가 다시 시도한다.
+                        est = _est_base((0, qty[1]), est_minsec)
                     self.stop_event.wait(0.5)
                     continue
 
@@ -2745,6 +2851,45 @@ class FishingWorker(threading.Thread):
                     print("[안내] 낚시를 중지하고 대기합니다. 게임 재접속 후 "
                           "'자동 감지' -> '시작'을 눌러 재개하세요.")
                     return
+
+                # 판독 실패 대비 자동 회수(261216c): 창 최소화 등으로 못 읽어도 마지막 판독 성공을
+                # 기준으로 (회수 조건 − 그때 수량) × 최소 획득 시간 뒤에 회수한다. 회수 루틴은
+                # bring_game_to_front 로 최소화된 창도 되살려 앞으로 부른다.
+                ms = (est.get("minsec") if est else None) or est_minsec
+                if est is None or not ms:
+                    if not est_noted:
+                        print(f"[{now}] 자동 회수 예정 없음 — "
+                              + ("이번 실행에서 살림망을 읽은 적이 없습니다" if est is None
+                                 else "최소 획득 시간을 읽은 적이 없습니다"))
+                        est_noted = True
+                else:
+                    target = est["mx"] - TANK_COLLECT_MARGIN
+                    left_fish = max(0, target - est["cur"])
+                    due = est["t"] + left_fish * ms if est_retry_at is None else est_retry_at
+                    remain = due - time.monotonic()
+                    if not est_noted:
+                        print(f"[{now}] 자동 회수 예정: 마지막 판독 {est['cur']}/{est['mx']}"
+                              f"({time.strftime('%H:%M:%S', time.localtime(est['wall']))}) — "
+                              f"회수 조건 {target}개까지 {left_fish}마리 × 최소 {ms}초 = "
+                              f"{left_fish * ms}초 → "
+                              f"{time.strftime('%H:%M:%S', time.localtime(time.time() + max(0.0, remain)))}"
+                              f" (지금부터 {_fmt_dur(remain)}). 그 전에 다시 읽히면 취소합니다")
+                        est_noted = True
+                    if remain <= 0:
+                        print(f"[{now}] [자동 회수] 살림망을 계속 못 읽어 예정 시각이 됐습니다 — "
+                              f"회수 루틴을 실행합니다")
+                        _stop_watch_capture()
+                        if run_fishing_routine():
+                            est = _est_base((0, est["mx"]), ms)       # 비웠다 → 0마리부터 다시 센다
+                            est_retry_at, est_retry_gap, est_noted = None, ESTIMATE_RETRY_SEC, False
+                        else:
+                            est_retry_at = time.monotonic() + est_retry_gap
+                            print(f" -> [자동 회수] 완료를 확인하지 못했습니다 — "
+                                  f"{_fmt_dur(est_retry_gap)} 뒤 다시 시도합니다")
+                            est_retry_gap = min(est_retry_gap * 2, ESTIMATE_RETRY_MAX)
+                        self.stop_event.wait(0.5)
+                        continue
+                    interval = max(1.0, min(interval, remain))    # 예정 시각을 넘겨 자지 않는다
 
             self.stop_event.wait(interval)
 
