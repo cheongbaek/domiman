@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- HmMouse — HIDMaestro 가상 USB 마우스 도우미(domiman 새 설치 구조, 명세 §6).
+       빌드는 build.ps1 이 한다(자체 포함 단일 exe + 배포 zip). .NET 10 SDK 필요 — HIDMaestro.Core 가 net10.0.
+       ★HIDMaestro.Core.dll 은 이 리포(Public)에 넣지 않는다★ — HIDMaestroDir 로 가리킨다.
+         dotnet publish ... -p:HIDMaestroDir=<HIDMaestro.Core.dll 이 있는 폴더> -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <!-- HIDMaestro.Core 는 net10.0(Windows 10.0.26100 대상)이지만 WinRT 투영(Microsoft.Windows.SDK.NET)을 쓰지 않는다.
+         그래서 버전 없는 net10.0-windows 로 둔다 — 26 MB 짜리 투영 DLL 이 딸려 오지 않는다. -->
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+
+    <AssemblyName>HmMouse</AssemblyName>
+    <RootNamespace>HmMouse</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>HmMouse</Product>
+    <Description>domiman HIDMaestro virtual mouse helper</Description>
+    <Copyright>domiman</Copyright>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+
+    <!-- 트리밍·단일 파일 분석기를 빌드 때부터 켠다(경고가 있으면 build.ps1 이 트리밍을 거부한다) -->
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableSingleFileAnalyzer>true</EnableSingleFileAnalyzer>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+
+    <!-- publish/·out/ 은 build.ps1 의 산출물 폴더 -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);publish/**;out/**</DefaultItemExcludes>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <HIDMaestroDir Condition="'$(HIDMaestroDir)' == ''">C:\web\tools\hidmaestro\HIDMaestro-v2.4.2</HIDMaestroDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="HIDMaestro.Core">
+      <HintPath>$(HIDMaestroDir)\HIDMaestro.Core.dll</HintPath>
+    </Reference>
+  </ItemGroup>
+
+  <Target Name="CheckHIDMaestro" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(HIDMaestroDir)\HIDMaestro.Core.dll')"
+           Text="HIDMaestro.Core.dll 이 없다: $(HIDMaestroDir) — build.ps1 로 빌드하면 공식 릴리스를 받아 해시를 확인해 쓴다" />
+  </Target>
+
+</Project>

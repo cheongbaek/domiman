@@ -23,6 +23,7 @@ import os
 import re
 import random
 import json
+import math
 import queue
 import socket
 import ssl
@@ -87,6 +88,16 @@ if getattr(sys, 'frozen', False):
 else:
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
     LOG_DIR = SCRIPT_DIR
+
+# 261216f — 새 설치 구조(boot.py 가 띄운다, C:\web\design\domiman 설치 구현 명세 §5·§7):
+#   DOMIMAN_HOME   = 설치 폴더 → 설정·자격·로그·ocr_dump 는 여기(앱 폴더 app\<판>\ 은 판마다 바뀌므로)
+#   DOMIMAN_MODELS = easyocr 모델 폴더(models\<id>)
+#   DOMIMAN_HELPER = HIDMaestro 가상 마우스 도우미 HmMouse.exe(6-1절)
+#   DOMIMAN_BOOT / DOMIMAN_UPDATER = 다시 띄우기·갱신 명령(큰따옴표로 싼 경로들), DOMIMAN_TRIAL = 시험 시작
+DOMIMAN_HOME = os.environ.get("DOMIMAN_HOME") or None
+if DOMIMAN_HOME:
+    LOG_DIR = DOMIMAN_HOME
+OCR_MODEL_DIR = os.environ.get("DOMIMAN_MODELS") or os.path.join(SCRIPT_DIR, "ocr_model")
 
 ICON_PATH = os.path.join(SCRIPT_DIR, "app.ico")   # GUI 창(제목표시줄/작업표시줄) 아이콘
 
@@ -666,52 +677,69 @@ def send_report(code):
 # 통째로 교체하면 된다(실행 중인 exe 자체는 덮어쓸 수 없는 Windows 제약을
 # 이렇게 피한다). frozen 상태에서 재시작은 exe(launcher) 자신을 다시 띄우는
 # 것으로 충분 — 재시작된 launcher가 방금 교체된 새 domiman.py를 다시 읽는다.
-# 261216e = 261216d 에서 가상 마우스(Interception)만 뺀 판 — 클릭은 전부 예전 소프트웨어 클릭(그 코드는 브랜치 domiman-261216d 에 보관).
 # ============================================================
-APP_VERSION = "261216e"
-UPDATE_REPO = "cheongbaek/domiman"
-UPDATE_BRANCH = "main"
-UPDATE_RAW_BASE = f"https://raw.githubusercontent.com/{UPDATE_REPO}/{UPDATE_BRANCH}"
+APP_VERSION = "261216f"
+# 261216f = 새 설치 프로그램용 첫 판: HIDMaestro 가상 마우스(살림망 회수에만) + 설치 폴더 경로(DOMIMAN_HOME) + ⟳ = 서명된
+#   GitHub Releases 매니페스트(boot\\updater.py). ★리포의 version.txt 는 옛 exe 설치본 채널이라 261216e 에 고정 — 이 판부터
+#   배포는 GitHub Releases 로 한다(C:\\web\\design\\domiman 설치 구현 명세 §3·§9).★
+
+
+def _quoted_cmd(name):
+    """boot.py 가 준 명령(환경 변수 — 큰따옴표로 싼 경로들)을 목록으로. 없으면 None."""
+    v = os.environ.get(name) or ""
+    parts = re.findall(r'"([^"]+)"', v)
+    return parts or None
+
+
+UPDATER_CMD = _quoted_cmd("DOMIMAN_UPDATER")
+BOOT_CMD = _quoted_cmd("DOMIMAN_BOOT")
+
+
+def mark_healthy():
+    """새 판 시험 시작(DOMIMAN_TRIAL)이면 창·OCR 이 다 떴다고 boot.py 에 알린다 — 안 오면 boot.py 가 직전 판으로 되돌린다."""
+    if not (os.environ.get("DOMIMAN_TRIAL") and DOMIMAN_HOME):
+        return
+    try:
+        d = os.path.join(DOMIMAN_HOME, "state", "health")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, f"{APP_VERSION}.ok"), "w", encoding="utf-8") as fp:
+            fp.write(time.strftime("%Y-%m-%d %H:%M:%S"))
+        print(f"[시스템] 새 판 {APP_VERSION} 시작 확인 표시를 남겼습니다.")
+    except Exception as e:
+        print(f"[시스템] 시작 확인 표시를 못 남김: {e}")
 
 
 def fetch_latest_version():
-    """리포의 version.txt를 읽어온다. 형식이 다르거나 통신 실패면 None."""
+    """updater.py check --json → (최신 판 | None, 오류 문구 | None, 안내 문구)."""
+    if not UPDATER_CMD:
+        return None, "새 설치 프로그램으로 설치한 경우에만 ⟳ 갱신이 됩니다", ""
     try:
-        resp = requests.get(f"{UPDATE_RAW_BASE}/version.txt", timeout=10)
-        resp.raise_for_status()
-        v = resp.text.strip()
-        return v if re.fullmatch(r"\d{6}[a-z]", v) else None
-    except Exception:
-        return None
+        r = subprocess.run(UPDATER_CMD + ["check", "--json"], capture_output=True, timeout=60,
+                           creationflags=0x08000000)
+        line = (r.stdout.decode("utf-8", "replace").strip().splitlines() or [""])[-1]
+        info = json.loads(line)
+    except Exception as e:
+        return None, f"갱신 확인 실패({e})", ""
+    if info.get("error"):
+        return None, f"갱신 확인 실패({info['error']})", ""
+    latest = info.get("latest")
+    return (latest if info.get("update") else APP_VERSION), None, info.get("notes") or ""
 
 
-def download_latest_source():
-    """리포의 domiman.py 원본 전체를 텍스트로 받아온다. 실패면 None."""
+def apply_update_and_restart():
+    """updater.py apply --yes 를 콘솔 창으로 돌리고(진행률이 보인다) 끝나기를 기다린다.
+    성공하면 boot.py 로 다시 띄우고 끝낸다(boot 가 새 판을 시험 시작). 실패면 False 를 돌려준다 — 지금 판은 그대로."""
     try:
-        resp = requests.get(f"{UPDATE_RAW_BASE}/domiman.py", timeout=15)
-        resp.raise_for_status()
-        return resp.text if resp.text.strip() else None
-    except Exception:
-        return None
-
-
-def apply_update_and_restart(new_source):
-    """새 소스로 이 파일을 원자적으로 교체하고 재시작한다.
-    쓰다가 중단돼도 os.replace 직전까지는 원본이 그대로 남아 안전하다.
-    성공하면 반환하지 않음(재시작 프로세스 기동 후 os._exit).
-    frozen(exe)이면 launcher(domiman.exe) 자신을 인자 없이 재기동해 새
-    domiman.py를 다시 읽게 하고, 스크립트 모드면 같은 인터프리터로
-    domiman.py를 직접 재실행한다."""
-    target = os.path.abspath(__file__)
-    tmp = target + ".new"
-    with open(tmp, "w", encoding="utf-8") as fp:
-        fp.write(new_source)
-    os.replace(tmp, target)
-    if getattr(sys, "frozen", False):
-        subprocess.Popen([sys.executable])
-    else:
-        subprocess.Popen([sys.executable, target])
-    os._exit(0)   # 새 프로세스를 이미 띄웠으므로 네이티브 스레드 정리 대기 없이 즉시 종료
+        r = subprocess.run(UPDATER_CMD + ["apply", "--yes"], creationflags=0x00000010)    # CREATE_NEW_CONSOLE
+    except Exception as e:
+        print(f"[업데이트] 갱신 도구를 못 띄움: {e}")
+        return False
+    if r.returncode != 0:
+        print(f"[업데이트] 갱신 실패(종료 코드 {r.returncode}) — 지금 판을 그대로 씁니다.")
+        return False
+    _vm_shutdown()
+    subprocess.Popen(BOOT_CMD)
+    os._exit(0)
 
 
 # ============================================================
@@ -1477,13 +1505,577 @@ def _own_input_recently():
     return time.time() < _input_guard_until
 
 
+# ============================================================
+# [6-1. 가상 마우스 — HIDMaestro 가상 USB(HID) 마우스로 끌어서 누른다 (261216f)]
+# ============================================================
+# 살림망 회수 루틴(run_fishing_routine) 안의 클릭만 이 길로 간다(사용자 2026-12-16 — "이 새로운 마우스 로직은
+# 살림망 회수에만 사용한다"). 미끼·낚싯대 교체·낚시 재개 등 나머지 클릭과 키(Enter·ESC)는 예전 그대로.
+# 장치: HIDMaestro(UMDF2 사용자 모드 드라이버 — 커널 드라이버·재부팅 없음)가 만든 가상 HID 마우스. Windows·게임에는
+#   진짜 USB 마우스로 보인다(Raw Input 에 그 장치로, INJECTED 표시 없음). 도우미 HmMouse.exe(C#, 설치 폴더 helper\)를
+#   처음 쓸 때 띄우고 stdin/stdout 으로 명령한다(m dx dy · d · u — 줄마다 ok). 이 프로세스가 끝나면 stdin 이 닫혀
+#   도우미가 장치를 지우고 스스로 끝난다. 로컬 TCP 는 쓰지 않는다(다른 프로그램이 붙어 하드웨어 입력을 낼 수 있다).
+# 움직임(261216b 와 같다): 8ms 마다 상대 이동 보고 하나, 굽은 3차 베지어 경로, 최소 저크 속도, 피츠 시간(0.12~0.8초 ±15%),
+#   커서를 매번 읽어 오차의 35% 를 보탬(포인터 가속 대응), 끝 몇 px 은 작은 보고로. 누르기 직전 위치를 두 번 읽어 목표 ±1px,
+#   맨 앞 창·커서 아래 창이 게임일 때만 누른다(이 입력은 진짜 장치 입력이라 UAC 창 위도 누를 수 있으므로). 뗌은 반드시 보낸다.
+# 실게임 검증(2026-12-16 19:47~19:50, 서버 PC, 261216e 회수 루틴 + 이 움직임): 3회 모두 SUCCESS, 클릭 18개가 Raw Input 상
+#   전부 HIDMaestro 장치의 눌림 1·뗌 1, 목표 픽셀 그대로, SendInput 마우스 입력 0건(apps\domiman\AGENTS.md 1-1절).
+# ★쓸 수 있을 때만 쓴다★ — 도우미가 없거나(DOMIMAN_HELPER 없음·파일 없음) 안 뜨거나, 설정 virtual_mouse=false 면 예전
+#   소프트웨어 클릭. 가상 클릭 한 번이 실패하면(사람이 마우스를 잡음·자리 어긋남·맨 앞 창이 게임 아님 등) 그 클릭만 예전
+#   방식으로. 눌림이 나간 뒤의 실패(뗌이 안 나감)는 다시 누르지 않고 소프트웨어 뗌만. 장치 쪽 실패가 3번 거듭되면 이번 실행 동안 끈다.
+
+VMOUSE_PROFILE = "logitech-usb-optical-mouse"     # HIDMaestro 내장 프로필(046D:C077 — 평범한 3버튼 마우스)
+VMOUSE_READY_TIMEOUT = 30.0                       # 도우미가 장치를 만들고 'ready' 를 낼 때까지(처음엔 드라이버 설치 포함)
+VMOUSE_REPLY_TIMEOUT = 3.0                        # 명령 하나의 답(보통 1~2ms)
+
+
+class _VmStop(BaseException):
+    """가상 클릭을 그만둔 이유(누르기 전). **BaseException 계열**이다 — RoutineAborted 와 같은 까닭으로,
+    루틴 곳곳의 `except Exception` 이 삼키지 못하게. click_real 안에서 잡아 예전 방식으로 넘어간다."""
+
+
+class _VmDevice(_VmStop):
+    """장치 쪽 실패(보고가 장치로 안 나감·커서가 안 따라옴). 거듭되면 이번 실행 동안 가상 마우스를 끈다."""
+
+
+class _VmStuck(_VmDevice):
+    """눌림은 나갔는데 뗌이 안 나갔다 — 다시 누르지 말고 뗌만 보내야 한다."""
+
+
+class _VmPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+# domiman 의 ctypes.windll.user32 와 따로 연다(인자형 설정이 서로 번지지 않게)
+_vm_u32 = ctypes.WinDLL("user32", use_last_error=True)
+_vm_u32.GetCursorPos.argtypes = [ctypes.POINTER(_VmPoint)]
+_vm_u32.GetCursorPos.restype = ctypes.c_int
+_vm_u32.OpenInputDesktop.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+_vm_u32.OpenInputDesktop.restype = ctypes.c_void_p
+_vm_u32.GetUserObjectInformationW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+                                              ctypes.POINTER(ctypes.c_uint32)]
+_vm_u32.GetUserObjectInformationW.restype = ctypes.c_int
+_vm_u32.CloseDesktop.argtypes = [ctypes.c_void_p]
+_vm_u32.CloseDesktop.restype = ctypes.c_int
+_vm_u32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+_vm_u32.GetAsyncKeyState.restype = ctypes.c_short
+_vm_u32.GetForegroundWindow.argtypes = []
+_vm_u32.GetForegroundWindow.restype = ctypes.c_void_p
+_vm_u32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+_vm_u32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+_vm_u32.WindowFromPoint.argtypes = [_VmPoint]
+_vm_u32.WindowFromPoint.restype = ctypes.c_void_p
+_vm_u32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+_vm_u32.GetAncestor.restype = ctypes.c_void_p
+_vm_u32.IsWindow.argtypes = [ctypes.c_void_p]
+_vm_u32.IsWindow.restype = ctypes.c_int
+
+
+def _vm_cursor():
+    p = _VmPoint()
+    if not _vm_u32.GetCursorPos(ctypes.byref(p)):
+        # 실패를 (0,0) 으로 읽으면 커서를 구석까지 끌고 가 누른다(검토 지적) — 반드시 멈춘다
+        raise _VmStop(f"커서 위치를 못 읽음(오류 {ctypes.get_last_error()}) — 잠금 화면·UAC 등")
+    return p.x, p.y
+
+
+def _vm_desktop_ok():
+    """입력 데스크톱이 기본 바탕화면인가(잠금 화면·UAC·Ctrl+Alt+Del 이면 False — 이 입력은 거기에도 들어간다)."""
+    h = _vm_u32.OpenInputDesktop(0, 0, 0x0001)          # DESKTOP_READOBJECTS
+    if not h:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(128)
+        need = ctypes.c_uint32(0)
+        if not _vm_u32.GetUserObjectInformationW(h, 2, buf, ctypes.sizeof(buf), ctypes.byref(need)):   # UOI_NAME
+            return False
+        return buf.value == "Default"
+    finally:
+        _vm_u32.CloseDesktop(h)
+
+
+def _vm_pid(h):
+    p = ctypes.c_uint32(0)
+    if h:
+        _vm_u32.GetWindowThreadProcessId(h, ctypes.byref(p))
+    return p.value
+
+
+def _vm_guard(pos):
+    """누르기 직전: 맨 앞 창과 커서 아래 창이 게임 프로세스의 것인지."""
+    hwnd = GAME_HWND
+    if not hwnd or not _vm_u32.IsWindow(hwnd):
+        raise _VmStop("게임 창을 모름")
+    gp = _vm_pid(hwnd)
+    if _vm_pid(_vm_u32.GetForegroundWindow()) != gp:
+        raise _VmStop("맨 앞 창이 게임이 아님")
+    at = _vm_u32.WindowFromPoint(_VmPoint(int(pos[0]), int(pos[1])))
+    root = _vm_u32.GetAncestor(at, 2) if at else None      # GA_ROOT
+    if _vm_pid(root or at) != gp:
+        raise _VmStop(f"커서 아래 창이 게임이 아님 {tuple(pos)}")
+
+
+class _VmBackend:
+    """HmMouse.exe(HIDMaestro) 도우미를 띄워 stdin/stdout 으로 명령한다. 이 객체가 살아 있는 동안 가상 마우스도 있다.
+    답은 읽기 전용 스레드가 큐에 넣고, 명령은 VMOUSE_REPLY_TIMEOUT 안에 답이 없으면 장치 실패(_VmDevice)로 본다
+    — 도우미가 멈춰도 domiman 이 같이 멈추지 않게."""
+
+    def __init__(self, exe, profile=VMOUSE_PROFILE):
+        self.warnings = []
+        self.replies = queue.Queue()
+        self.dead = False
+        self.lock = threading.Lock()
+        try:
+            self.err = open(os.path.join(LOG_DIR, "hmmouse.log"), "ab")     # 도우미의 진단 로그(stderr)
+        except OSError:
+            self.err = subprocess.DEVNULL
+        self.p = subprocess.Popen([exe, "--stdio", "--profile", profile],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err,
+                                  creationflags=0x08000000)                 # CREATE_NO_WINDOW
+        threading.Thread(target=self._reader, daemon=True).start()
+        try:
+            first = self.replies.get(timeout=VMOUSE_READY_TIMEOUT)
+        except queue.Empty:
+            first = None
+        if not first or not first.startswith("ready"):
+            self.close()
+            raise OSError(f"도우미가 장치를 만들지 못함({first or '응답 없음'}) — {os.path.join(LOG_DIR, 'hmmouse.log')}")
+        self.info = first[5:].strip()
+
+    def _reader(self):
+        try:
+            for raw in self.p.stdout:
+                self.replies.put(raw.decode("utf-8", "replace").strip())
+        except Exception:
+            pass
+        self.dead = True
+        self.replies.put(None)
+
+    def _cmd(self, line):
+        with self.lock:
+            if self.dead or self.p.poll() is not None:
+                raise _VmDevice("가상 마우스 도우미가 꺼져 있음")
+            try:
+                self.p.stdin.write((line + "\n").encode("ascii"))
+                self.p.stdin.flush()
+            except OSError as e:
+                raise _VmDevice(f"도우미에 명령을 못 보냄({e})")
+            try:
+                r = self.replies.get(timeout=VMOUSE_REPLY_TIMEOUT)
+            except queue.Empty:
+                # 답이 늦게 오면 다음 명령의 답과 뒤섞인다 — 도우미를 끝내고 이번 실행 동안 가상 마우스를 끈다.
+                # (HIDMaestro README: 실행 중 다른 프로그램이 드라이버·장치를 지우면 SubmitMouse 가 끝없이 기다릴 수 있다)
+                self.dead = True
+                try:
+                    self.p.kill()
+                except Exception:
+                    pass
+                _vm_disable(f"도우미가 {VMOUSE_REPLY_TIMEOUT:.0f}초 동안 답하지 않음('{line}')")
+                raise _VmDevice(f"도우미가 {VMOUSE_REPLY_TIMEOUT:.0f}초 동안 답하지 않음('{line}') — 도우미를 끝냄")
+            if r is None:
+                raise _VmDevice("가상 마우스 도우미가 끝났음")
+            if not r.startswith("ok"):
+                raise _VmDevice(f"도우미가 '{line}' 에 '{r}' 로 답함")
+            return r
+
+    def describe(self):
+        return f"HIDMaestro 가상 마우스({self.info})"
+
+    def mouse_rel(self, dx, dy):
+        self._cmd(f"m {int(dx)} {int(dy)}")
+
+    def mouse_button(self, state):
+        cmd = {0x001: "d", 0x002: "u"}.get(state)
+        if cmd is None:
+            return False
+        try:
+            self._cmd(cmd)
+            return True
+        except _VmDevice:
+            return False
+
+    def close(self):
+        """stdin 을 닫으면 도우미가 버튼을 떼고 장치를 지우고 끝난다."""
+        try:
+            if self.p.stdin:
+                self.p.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.p.wait(timeout=3)
+        except Exception:
+            try:
+                self.p.kill()
+            except Exception:
+                pass
+
+
+def _vm_bezier(p0, p1, p2, p3, s):
+    u = 1.0 - s
+    a, b, c, d = u * u * u, 3 * u * u * s, 3 * u * s * s, s * s * s
+    return (a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0],
+            a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1])
+
+
+def _vm_minjerk(u):
+    return u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+
+
+def _vm_clamp(v, lo, hi):
+    return lo if v < lo else hi if v > hi else v
+
+
+class _VmInput:
+    """끌어서 옮기기·확인·누르기. 시험 도구 tools\\domiman-quiztest\\work\\vmouse.VInput 과 같은 알고리즘(2026-12-16 실게임 검증판)."""
+    STEP = 0.008          # 보고 간격(125Hz — 보통 마우스의 보고 주기)
+    MAX_PACKET = 127      # 보고 하나의 최대 이동. 한 틱에 보고는 하나뿐
+    K_FB = 0.35           # 피드백 몫(감쇠)
+    PRESS_TOL = 1         # 누를 때 허용 오차(px)
+    TRACK_MIN, TRACK_FRAC = 60.0, 0.25    # 계획 경로에서 이만큼 벗어나면 멈춤
+    JUMP_MIN, JUMP_MULT = 25.0, 3.0       # 우리 보고로 설명 안 되는 한 틱 이동이 이만큼이면 '사람이 잡음'
+    SETTLE_WAIT = 0.024
+
+    def __init__(self, backend, check=None):
+        self.b = backend
+        self.rng = random.Random()
+        self.check = check
+        self.gain = 1.0
+        self.last_move = {}
+        self._mv = None
+
+    def _chk(self):
+        if self.check is not None:
+            self.check()
+
+    def _packet(self, mx, my):
+        m = max(abs(mx), abs(my))
+        if m > self.MAX_PACKET:
+            s = self.MAX_PACKET / m
+            mx, my = int(mx * s), int(my * s)
+        if not (mx or my):
+            return 0, 0
+        mv = self._mv
+        if mv is not None:
+            tot = mv["mickeys"] + abs(mx) + abs(my)
+            if tot > mv["budget"]:
+                raise _VmDevice(f"한 번 옮기는 데 미키 {tot} — 상한 {mv['budget']} 초과(커서가 안 따라옴)")
+            mv["mickeys"] = tot
+            mv["packets"] += 1
+        self.b.mouse_rel(mx, my)
+        return mx, my
+
+    def _glide(self, p3, T, bend_scale=1.0, on_step=None):
+        rng = self.rng
+        c0 = _vm_cursor()
+        dx, dy = p3[0] - c0[0], p3[1] - c0[1]
+        D = math.hypot(dx, dy)
+        if D < 1:
+            return
+        nx, ny = -dy / D, dx / D
+        lim = min(0.15 * D, 80.0)
+        bend = _vm_clamp(rng.gauss(0, 0.07 * D), -lim, lim) * bend_scale
+        a1, a2 = rng.uniform(0.2, 0.35), rng.uniform(0.6, 0.8)
+        b1, b2 = bend * rng.uniform(0.6, 1.2), bend * rng.uniform(0.3, 0.9)
+        p0 = (float(c0[0]), float(c0[1]))
+        p1 = (p0[0] + dx * a1 + nx * b1, p0[1] + dy * a1 + ny * b1)
+        p2 = (p0[0] + dx * a2 + nx * b2, p0[1] + dy * a2 + ny * b2)
+        track_lim = max(self.TRACK_MIN, self.TRACK_FRAC * D)
+        t0 = time.perf_counter()
+        prev_want, prev_pos = p0, c0
+        sent = []                   # 지난 두 틱에 보낸 보고(오래된 것 먼저)
+        reads = [c0]                # 지난 세 번 읽은 위치
+        last_mag, carry = 0.0, (0.0, 0.0)
+        while True:
+            self._chk()
+            u = min(1.0, (time.perf_counter() - t0) / T)
+            want = _vm_bezier(p0, p1, p2, p3, _vm_minjerk(u))
+            pos = _vm_cursor()
+            reads = (reads + [pos])[-3:]
+            g = self.gain
+            if sent:                # ① 우리 보고로 설명되지 않는 이동 = 사람이 마우스를 잡았다
+                m1 = sent[-1]
+                ux = pos[0] - prev_pos[0] - g * m1[0]
+                uy = pos[1] - prev_pos[1] - g * m1[1]
+                big = g * max(math.hypot(*s) for s in sent)
+                if math.hypot(ux, uy) > self.JUMP_MIN + self.JUMP_MULT * big:
+                    raise _VmStop(f"커서가 보고와 상관없이 {math.hypot(ux, uy):.0f}px 움직임(사람이 마우스를 잡음)")
+            if len(sent) == 2 and len(reads) == 3:      # ② 이득 배우기(최근 두 틱 합)
+                sm = math.hypot(sent[0][0] + sent[1][0], sent[0][1] + sent[1][1])
+                if sm >= 4:
+                    r = math.hypot(reads[2][0] - reads[0][0], reads[2][1] - reads[0][1]) / sm
+                    self.gain = g = _vm_clamp(0.6 * g + 0.4 * _vm_clamp(r, 0.25, 4.0), 0.3, 4.0)
+            ex, ey = prev_want[0] - pos[0], prev_want[1] - pos[1]       # ③ 계획 경로에서 크게 벗어남
+            if math.hypot(ex, ey) > track_lim:
+                raise _VmDevice(f"계획 경로에서 {math.hypot(ex, ey):.0f}px 벗어남(막힘·안 따라옴)")
+            fx = want[0] - prev_want[0] + self.K_FB * ex                 # ④ 증분 + 감쇠 피드백
+            fy = want[1] - prev_want[1] + self.K_FB * ey
+            mx, my = fx / g + carry[0], fy / g + carry[1]
+            mag = math.hypot(mx, my)
+            cap = 1.5 * last_mag + 2.0                                   # 크기 변화율 제한
+            if mag > cap:
+                mx, my = mx * cap / mag, my * cap / mag
+            rx, ry = int(round(mx)), int(round(my))
+            carry = (_vm_clamp(mx - rx, -0.5, 0.5), _vm_clamp(my - ry, -0.5, 0.5))
+            rx, ry = self._packet(rx, ry)
+            sent = (sent + [(rx, ry)])[-2:]
+            last_mag = math.hypot(rx, ry)
+            prev_pos, prev_want = pos, want
+            if on_step:
+                on_step()
+            if u >= 1.0:
+                return
+            time.sleep(self.STEP * rng.uniform(0.85, 1.15))
+
+    def _settle(self, tx, ty, on_step=None, max_iter=40):
+        """끝 몇 px 을 작은 보고로. 보고마다 커서에 반영될 때까지 기다린다. 반환 = 남은 오차."""
+        gs = min(self.gain, 1.0)
+        sign, stepn = [0, 0], [8, 8]
+        prev = _vm_cursor()
+        for i in range(max_iter):
+            self._chk()
+            ex, ey = tx - prev[0], ty - prev[1]
+            tol = 0 if i < 25 else 1
+            if abs(ex) <= tol and abs(ey) <= tol:
+                return ex, ey
+            cmd = []
+            for ax, e in enumerate((ex, ey)):
+                if e == 0:
+                    cmd.append(0)
+                    continue
+                a = abs(e)
+                n = 1 if a <= 2 else int(_vm_clamp(round(0.7 * a / gs), 1, 8))
+                s = 1 if e > 0 else -1
+                if sign[ax] and s != sign[ax]:
+                    n = max(1, min(n, stepn[ax] // 2))
+                sign[ax], stepn[ax] = s, n
+                cmd.append(s * n)
+            mx, my = self._packet(cmd[0], cmd[1])
+            if on_step:
+                on_step()
+            t_end = time.perf_counter() + self.SETTLE_WAIT
+            time.sleep(self.STEP)
+            cur = _vm_cursor()
+            while cur == prev and time.perf_counter() < t_end:
+                time.sleep(0.002)
+                cur = _vm_cursor()
+            jump = math.hypot(cur[0] - prev[0], cur[1] - prev[1])
+            if jump > self.JUMP_MIN + 4.0 * max(1.0, gs) * math.hypot(mx, my):
+                raise _VmStop(f"끝맞춤 중 커서가 {jump:.0f}px 튐(사람이 마우스를 잡음)")
+            if cur != prev and max(abs(mx), abs(my)) >= 2:
+                gs = _vm_clamp(0.5 * gs + 0.5 * _vm_clamp(jump / math.hypot(mx, my), 0.25, 4.0), 0.3, 4.0)
+            prev = cur
+        return tx - prev[0], ty - prev[1]
+
+    def move_to(self, tx, ty, on_step=None):
+        self._chk()
+        if not _vm_desktop_ok():
+            raise _VmStop("입력 데스크톱이 기본 바탕화면이 아님(잠금 화면·UAC 등)")
+        rng = self.rng
+        t_start = time.perf_counter()
+        cx, cy = _vm_cursor()
+        D = math.hypot(tx - cx, ty - cy)
+        self._mv = mv = {"packets": 0, "mickeys": 0, "budget": int(8 * D + 400)}
+        err = None
+        try:
+            if D >= 1:
+                T = _vm_clamp(0.10 + 0.09 * math.log2(1 + D / 30.0), 0.12, 0.8) * rng.uniform(0.85, 1.15)
+                if D > 250 and rng.random() < 0.2:          # 사람 손처럼 살짝 지나쳤다가 돌아온다
+                    k = min(0.04 * D, 14.0) * rng.uniform(0.5, 1.0)
+                    aim = (tx + (tx - cx) / D * k + rng.gauss(0, 1.5), ty + (ty - cy) / D * k + rng.gauss(0, 1.5))
+                    self._glide(aim, T, on_step=on_step)
+                    time.sleep(rng.uniform(0.03, 0.07))
+                    self._glide((tx, ty), rng.uniform(0.10, 0.16), bend_scale=0.3, on_step=on_step)
+                else:
+                    self._glide((tx, ty), T, on_step=on_step)
+            err = self._settle(tx, ty, on_step=on_step)
+        finally:
+            self._mv = None
+            self.last_move = {"dist": round(D, 1), "sec": round(time.perf_counter() - t_start, 3), "err": err,
+                              "packets": mv["packets"]}
+        return err
+
+    def _release(self, up):
+        for _ in range(4):
+            if self.b.mouse_button(up):
+                return True
+            time.sleep(0.01)
+        return False
+
+    def press(self, tx, ty, on_step=None, guard=None, on_press=None):
+        pre = self.rng.uniform(0.04, 0.10)
+        hold = self.rng.uniform(0.06, 0.12)
+        p2 = None
+        for attempt in (1, 2):
+            self._chk()
+            p1 = _vm_cursor()
+            time.sleep(pre if attempt == 1 else 0.04)
+            p2 = _vm_cursor()
+            off = max(abs(p2[0] - tx), abs(p2[1] - ty))
+            if p1 == p2 and off <= self.PRESS_TOL:
+                break
+            if attempt == 2 or off > 40:
+                raise _VmStop(f"누르기 직전 커서가 목표에 없음(목표 {tx},{ty} / 읽음 {p1}→{p2})")
+            self._mv = {"packets": 0, "mickeys": 0, "budget": 400}
+            try:
+                self._settle(tx, ty, on_step=on_step)
+            finally:
+                self._mv = None
+        self._chk()
+        if not _vm_desktop_ok():
+            raise _VmStop("입력 데스크톱이 기본 바탕화면이 아님(잠금 화면·UAC 등)")
+        if guard is not None:
+            guard(p2)
+        down_ok = None
+        try:
+            if on_press is not None:
+                on_press()
+            down_ok = self.b.mouse_button(0x001)          # 왼쪽 누름
+            if not down_ok:
+                raise _VmDevice("누름 보고가 장치로 안 나감")
+            time.sleep(hold)
+        finally:
+            if on_press is not None:
+                try:
+                    on_press()
+                except BaseException:
+                    pass
+            up_ok = self._release(0x002)                  # 왼쪽 뗌 — 무슨 일이 있어도
+            if not up_ok and down_ok is not False:
+                raise _VmStuck("뗌 보고가 장치로 안 나감(버튼이 눌린 채일 수 있음)")
+        return {"pos": p2, "hold": round(hold, 3), "move": dict(self.last_move)}
+
+    def release_if_stuck(self):
+        """이전 실행이 강제로 끝나 왼쪽 버튼이 눌린 채 남았으면 뗀다(눌려 있을 때만)."""
+        if _vm_u32.GetAsyncKeyState(0x01) & 0x8000:
+            return "뗌" if self._release(0x002) else "실패"
+        return None
+
+
+_vm = None            # _VmInput 또는 None
+_vm_state = None      # None = 아직 안 봄, "on", "off"
+_vm_fails = 0
+_vm_lock = threading.Lock()
+
+
+def _vm_find_helper():
+    """도우미 HmMouse.exe 위치: DOMIMAN_HELPER(boot.py 가 준다) → domiman.py 옆 helper\\HmMouse.exe(개발용)."""
+    for p in (os.environ.get("DOMIMAN_HELPER"),
+              os.path.join(os.path.dirname(os.path.abspath(__file__)), "helper", "HmMouse.exe")):
+        if p and os.path.isfile(p):
+            return p
+    return None
+
+
+def _vm_get():
+    """가상 마우스(처음 한 번만 준비). 쓸 수 없으면 None — 그때는 예전 소프트웨어 클릭."""
+    global _vm, _vm_state
+    if _vm_state is None:
+        _vm_state = "off"
+        if load_config().get("virtual_mouse", True) is False:
+            print("[가상 마우스] 설정(virtual_mouse=false)으로 꺼 둠 — 예전 소프트웨어 클릭을 씁니다")
+            return None
+        exe = _vm_find_helper()
+        if exe is None:
+            print("[가상 마우스] 도우미(HmMouse.exe)가 없어 예전 소프트웨어 클릭을 씁니다 — 새 설치 프로그램으로 설치하면 생긴다")
+            return None
+        try:
+            be = _VmBackend(exe)
+        except Exception as e:
+            print(f"[가상 마우스] 쓸 수 없음({e}) — 예전 소프트웨어 클릭을 씁니다")
+            return None
+        _vm = _VmInput(be, check=check_abort)
+        st = _vm.release_if_stuck()
+        _vm_state = "on"
+        print(f"[가상 마우스] {be.describe()} 로 클릭합니다(살림망 회수 루틴에서만)"
+              + (f" (눌린 채였던 왼쪽 버튼: {st})" if st else ""))
+        for w in be.warnings:
+            print(f"[가상 마우스] 경고: {w}")
+    return _vm if _vm_state == "on" else None
+
+
+def _vm_disable(why):
+    """이번 실행 동안 가상 마우스를 끈다(그 뒤 클릭은 예전 소프트웨어 클릭)."""
+    global _vm_state
+    if _vm_state != "off":
+        _vm_state = "off"
+        print(f"[가상 마우스] {why} — 이번 실행 동안 끄고 예전 소프트웨어 클릭으로 누릅니다")
+
+
+def _vm_shutdown():
+    """프로그램 종료 때 — 도우미를 닫아 가상 마우스를 지운다(안 불러도 프로세스가 끝나면 도우미가 스스로 끝난다)."""
+    global _vm_state
+    if _vm is not None:
+        try:
+            _vm.b.close()
+        except Exception:
+            pass
+    _vm_state = "off"
+
+
+def _vm_failed():
+    global _vm_fails, _vm_state
+    _vm_fails += 1
+    if _vm_fails >= 3:
+        _vm_state = "off"
+        try:
+            _vm.b.close()
+        except Exception:
+            pass
+        print("[가상 마우스] 장치 쪽 실패가 거듭돼 이번 실행 동안 끕니다 — 예전 소프트웨어 클릭으로")
+
+
+# 가상 마우스를 쓰는 구간 표시(261216d~) — run_fishing_routine 이 자기 스레드에서만 켠다(click_real 이 본다).
+_vm_tls = threading.local()
+
+
+def _vm_click(x, y):
+    """가상 마우스로 화면 (x, y) 를 누른다. 반환: 누름 기록(dict) | None(예전 방식으로 눌러야 함).
+    중지 요청(RoutineAborted)은 그대로 올려 보낸다."""
+    global _vm_fails
+    with _vm_lock:
+        vi = _vm_get()
+        if vi is None:
+            return None
+        try:
+            vi.move_to(x, y, on_step=_mark_own_input)
+            rec = vi.press(x, y, on_step=_mark_own_input, guard=_vm_guard,
+                           on_press=lambda: _mark_own_input(0.3))
+        except _VmStuck as e:
+            print(f"[가상 마우스] {e} — 소프트웨어 뗌을 보냅니다")
+            ctypes.windll.user32.mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+            _vm_failed()
+            return {"pos": (x, y), "hold": 0, "move": dict(vi.last_move)}     # 눌림은 나갔다 — 다시 누르지 않는다
+        except _VmDevice as e:
+            print(f"[가상 마우스] {e} — 이번 클릭은 예전 방식으로")
+            _vm_failed()
+            return None
+        except _VmStop as e:
+            print(f"[가상 마우스] {e} — 이번 클릭은 예전 방식으로")
+            return None
+        except Exception as e:
+            print(f"[가상 마우스] 오류 {e!r} — 이번 클릭은 예전 방식으로")
+            return None
+        _vm_fails = 0
+        return rec
+
+
 def click_real(coords, delay=0.5):
     """coords는 항상 FHD 좌표. to_screen이 실제 화면 좌표로 변환.
     클릭 후 대기(delay)는 **전 호출부 0.5초로 통일**되어 있다 — 호출부에서
-    delay를 따로 넘기지 말고 이 기본값을 쓸 것(값 대장 참고)."""
+    delay를 따로 넘기지 말고 이 기본값을 쓸 것(값 대장 참고).
+
+    261216f: 살림망 회수 루틴(run_fishing_routine) 안에서는 HIDMaestro 가상 마우스(끌어서 이동 → 확인 → 누름,
+    위 6-1절)로 누르고, 쓸 수 없거나 그 클릭이 실패하면 예전 소프트웨어 클릭(SetCursorPos + mouse_event).
+    루틴 밖의 클릭은 늘 예전 소프트웨어 클릭."""
     check_abort()
     _mark_own_input()
     x, y = to_screen(coords)
+    rec = _vm_click(x, y) if getattr(_vm_tls, "on", False) else None
+    if rec is not None:
+        m = rec["move"]
+        print(f"[Click] FHD({int(coords[0])},{int(coords[1])}) -> SCR({x},{y}) "
+              f"[가상 마우스 {m.get('dist', 0):.0f}px {m.get('sec', 0):.2f}s]")
+        abort_sleep(delay)
+        return
     ctypes.windll.user32.SetCursorPos(x, y)
     time.sleep(0.1)
     ctypes.windll.user32.mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
@@ -2537,6 +3129,17 @@ def run_rod_swap_routine(reason="사유 미기재"):
 
 
 def run_fishing_routine(skip_cancel=False):
+    """살림망 수거 루틴 — 이 안의 클릭만 HIDMaestro 가상 마우스(6-1절)로 누른다(사용자 2026-12-16).
+    자기 스레드에만 표시를 켜고(다른 스레드의 클릭은 예전 방식) 예외로 끝나도 원래대로 돌린다. 설명·반환은 본체에."""
+    prev = getattr(_vm_tls, "on", False)
+    _vm_tls.on = True
+    try:
+        return _run_fishing_routine(skip_cancel)
+    finally:
+        _vm_tls.on = prev
+
+
+def _run_fishing_routine(skip_cancel=False):
     """살림망 수거(퀴즈 풀이) 루틴. 성공 여부와 무관하게 낚시를 재시작한다.
 
     skip_cancel=True면 맨 앞의 Enter+ESC 반복과 '낚시 취소' 클릭을 **무조건**
@@ -3653,11 +4256,12 @@ class DomimanApp:
         try:
             import easyocr
             r = easyocr.Reader(['ko', 'en'], gpu=False,
-                               model_storage_directory=os.path.join(SCRIPT_DIR, "ocr_model"),
+                               model_storage_directory=OCR_MODEL_DIR,
                                download_enabled=False)
             reader = r
             self.ocr_ready = True
             print("[시스템] OCR 모델 로드 완료.")
+            mark_healthy()      # 261216f — 새 판 시험 시작이면 boot.py 에 '잘 떴다'를 알린다
             self.root.after(0, lambda: self.set_status("idle"))
         except Exception:
             print("[오류] OCR 모델 로드 실패")
@@ -5104,7 +5708,10 @@ class DomimanApp:
         print(f"[업데이트] 버전 확인 중... (현재 {APP_VERSION})")
 
         def _bg():
-            latest = fetch_latest_version()
+            latest, err, notes = fetch_latest_version()
+            self._update_notes = notes
+            if err:
+                print(f"[업데이트] {err}")
             self.root.after(0, lambda: self._on_version_checked(latest))
 
         threading.Thread(target=_bg, daemon=True).start()
@@ -5113,7 +5720,7 @@ class DomimanApp:
         if not self._running():
             self.bt_update.configure(state="normal")
         if latest is None:
-            print("[업데이트] 버전 확인 실패(네트워크 오류).")
+            pass                     # 까닭은 _bg 가 이미 찍었다
         elif latest == APP_VERSION:
             print(f"[업데이트] 이미 최신 버전입니다. ({APP_VERSION})")
             self.lb_status.configure(text="업데이트가 없습니다.")
@@ -5152,28 +5759,20 @@ class DomimanApp:
                   command=top.destroy).pack(side="left")
 
     def _download_and_apply_update(self, latest):
+        """새 판 받기·설치는 updater.py 가 콘솔 창에서 한다(앱·패키지·모델·도우미 중 바뀐 것만). 성공하면 다시 띄운다."""
         self.bt_update.configure(state="disabled")
-        print(f"[업데이트] {latest} 다운로드 중...")
-
-        def _bg():
-            src = download_latest_source()
-            self.root.after(0, lambda: self._on_update_downloaded(src))
-
-        threading.Thread(target=_bg, daemon=True).start()
-
-    def _on_update_downloaded(self, src):
-        if not src:
-            print("[업데이트] 다운로드 실패. 잠시 후 다시 시도해 주세요.")
-            if not self._running():
-                self.bt_update.configure(state="normal")
-            return
-        print("[업데이트] 적용 후 재시작합니다...")
+        print(f"[업데이트] {latest} 받는 중... (새 창에 진행률이 나옵니다)")
         try:
             save_config(self.server_ip, MY_ID, self.pc_list)
             self._save_log_on_exit()
         except Exception:
             pass
-        apply_update_and_restart(src)   # 반환하지 않음(재시작 프로세스 기동 후 os._exit)
+
+        def _bg():
+            apply_update_and_restart()          # 성공하면 반환하지 않는다(다시 띄운 뒤 os._exit)
+            self.root.after(0, lambda: (None if self._running() else self.bt_update.configure(state="normal")))
+
+        threading.Thread(target=_bg, daemon=True).start()
 
     # ---------- 종료 ----------
     def on_exit_button(self):
@@ -5199,6 +5798,7 @@ class DomimanApp:
             if self._running():
                 self.worker.stop()
             self._save_log_on_exit()   # 로그 저장 OFF면 즉시 반환
+            _vm_shutdown()             # 261216f — 가상 마우스 도우미 닫기(장치 지움)
         except Exception:
             pass
         finally:

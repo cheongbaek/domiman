@@ -1,0 +1,3 @@
+# 잠금에서 뺄 패키지(uv pip compile --excludes)
+# windows-capture 가 opencv-python 을 요구하지만 cv2 는 opencv-python-headless 하나로 쓴다
+opencv-python

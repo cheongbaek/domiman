@@ -1,0 +1,29 @@
+# domiman 최상위 의존(새 설치 구조 — 구현 명세 4절).
+# 판은 옛 exe(261216e 설치본 _internal, requirements-build.txt)와 같게 고정 — 모두 cp314 win_amd64 휠이 있다.
+# 잠금 파일 다시 만들기(리포 루트에서, 한 줄로):
+#   C:\web\tools\uv\0.13.16\uv.exe pip compile installer\release\requirements.in --generate-hashes
+#     --python-version 3.14 --python-platform x86_64-pc-windows-msvc
+#     --excludes installer\release\excludes.txt -o installer\release\requirements.lock.txt
+# ※ torch 는 PyPI 판(Windows 는 CPU 전용 휠) — 옛 exe 의 2.9.1+cpu 와 같은 내용
+# ※ opencv 는 headless 하나만 — windows-capture 가 끌어오는 opencv-python 은 excludes.txt 로 뺀다
+#   (둘이 같은 cv2 폴더를 써서 같이 깔리면 cv2 가 깨진다 — requirements-build.txt 주석)
+# ※ pyautogui 와 그 딸림(pymsgbox·pyscreeze 등) 일부는 휠이 없어 설치 때 순수 파이썬 sdist 를 빌드한다
+
+easyocr==1.7.2
+torch==2.9.1
+torchvision==0.24.1
+numpy==2.4.1
+opencv-python-headless==5.0.0.93
+scipy==1.17.0
+scikit-image==0.26.0
+shapely==2.1.2
+pyclipper==1.4.0
+windows-capture==2.0.0
+pyautogui==0.9.54
+requests==2.32.5
+pywin32==311
+
+# 딸림 패키지도 옛 exe 판으로 고정(지정하지 않으면 최신이 들어온다 — pillow 13 등 시험 안 된 판)
+pillow==12.1.0
+python-bidi==0.6.11
+pyyaml==6.0.3
