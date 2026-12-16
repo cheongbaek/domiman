@@ -218,7 +218,7 @@ WGC 패키지가 없으면 **거부하지 않고** direct로 물러선다(예전
 | **배포 APK ②(리포 옆 사본)** | `macro\domiman.apk` — gitignore(`*.apk`)라 커밋 안 됨 |
 | 모바일 Python 원본 | `macro\domiman_m.py` (Chaquopy로 APK에 들어간다) |
 | 그 사본(반드시 동기화) | `macro\domiman-android\app\src\main\python\domiman_m.py` |
-| PC판 exe 설치본 | `C:\Program Files\domiman\domiman.exe` |
+| PC판 exe 설치본 | `C:\Program Files\domiman\domiman.exe` — **서버 PC 는 2026-12-16 새 설치본으로 바꿨다**(같은 폴더, 바로가기 = `python\…\pythonw.exe boot\boot.py` — 아래 '🆕 새 설치 프로그램') |
 | PC판 빌드 인터프리터 | `macro\venv314\Scripts\python.exe` (PyInstaller 있음) |
 
 **왜 빌드만 `dev`인가:** AGP/Chaquopy는 네이티브 빌드 도구라 **경로에 한글이 있으면
