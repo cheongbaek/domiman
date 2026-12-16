@@ -85,6 +85,8 @@ Type: filesandordirs; Name: "{app}\models"
 Type: filesandordirs; Name: "{app}\helper"
 Type: filesandordirs; Name: "{app}\cache"
 Type: filesandordirs; Name: "{app}\state"
+; boot.py·updater.py 를 돌리면 파이썬이 옆에 만든다(설치 기록에 없어 boot 폴더가 남았다 — 2026-12-16 제거 시험)
+Type: filesandordirs; Name: "{app}\boot\__pycache__"
 
 [Code]
 const
@@ -102,7 +104,10 @@ begin
   try
     Locator := CreateOleObject('WbemScripting.SWbemLocator');
     Service := Locator.ConnectServer('.', 'root\CIMV2');
-    Items := Service.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE ExecutablePath LIKE ''' + D + '\\%''');
+    { 이름을 좁힌다 — 제거할 때는 제거기 첫 단계(unins00N.exe)가 바로 이 폴더에서 돌고 있어, 이름을 안 가리면 자기 자신을
+      'domiman 실행 중'으로 보고 제거를 막는다(2026-12-16 시험 — 제거기가 종료 코드 1 로 아무것도 안 지웠다) }
+    Items := Service.ExecQuery('SELECT ProcessId FROM Win32_Process WHERE ExecutablePath LIKE ''' + D + '\\%'' AND ' +
+      '(Name = ''python.exe'' OR Name = ''pythonw.exe'' OR Name = ''HmMouse.exe'' OR Name = ''uv.exe'')');
     Result := (Items.Count > 0);
   except
     Result := False;
