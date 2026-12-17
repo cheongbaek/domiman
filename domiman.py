@@ -691,7 +691,11 @@ def send_report(code):
 # 이렇게 피한다). frozen 상태에서 재시작은 exe(launcher) 자신을 다시 띄우는
 # 것으로 충분 — 재시작된 launcher가 방금 교체된 새 domiman.py를 다시 읽는다.
 # ============================================================
-APP_VERSION = "261217a"
+APP_VERSION = "261218a"
+# 261218a = 미끼 교체 고침(2026-12-18 잔디 섬 낚시터에서 재현): ① 미끼 창 열림 판정을 머리줄 '보유 미끼' 글자 그림으로
+#   (예전 '버튼 자리 초록'은 잔디를 열린 창으로 봐 미끼 버튼을 안 누르고 빈 화면을 읽었다) ② 미끼를 하나도 못 알아보면 '후보 없음'이
+#   아니라 판독 실패 — 자리를 그대로 두고 다음 사이클에 다시 ③ '낚시 정지 감지'의 재개 전에 게임 창을 앞으로 ④ 감시 캡처 그림이
+#   15초 넘게 안 오면(창 최소화 등) 판독 실패로 본다 + 정지 구간의 첫 재개 때 팝업 자리 그림을 ocr_dump 에.
 # 261217a = 미끼 교체 순서(사용자 지정): 'BGOD 켜기' 버튼 → '미끼 교체'(미끼 창을 낚시를 끊지 않고 읽어 17종·수량을 보여 주고
 #   끌어서 순서·체크를 정해 저장 — [8-2] 절), 자동 교체는 저장한 순서의 다음 미끼로(끝까지 쓰면 멈춤), 원격 L·O(머리말 [2]).
 #   이름은 이름 칸 그림 대조(OCR 아님), 게임 조작 잠금(_game_lock), 설정 저장은 키 합치기(save_config_keys).
@@ -868,6 +872,15 @@ BAIT_ALLOWED = ("삼각 주먹떡밥", "크릴 새우 필라프", "갯지렁이 
 # 어긋나면 가장 가까운 무늬, 그래도 안 되면 그 칸만 easyocr. 시험·만든 도구: C:\web\tools\domiman-quiztest\work\bait261217\
 REGION_BAIT_SCAN = Rg(632, 586, 656, 224)     # 카드 8칸의 이름 바·수량 줄·버튼 줄(y 586~810)
 BAIT_CNT_ROW_Y = (618, 775)                   # 수량 줄('232 개') 중심 y — 이름 바 아래 19px
+# 미끼 창 열림 판정(261218a) = 창 머리줄의 '보유 미끼' 글자 그림 대조. **배경색으로 판정하지 말 것(실제 사고):**
+# 261217a 는 첫 줄 '사용하기' 버튼 자리에 초록이 30% 넘게 보이면 '열림'으로 봤는데(바다엔 그 색이 없다는 전제), 2026-12-18
+# 낚시터가 잔디 섬이라 닫힌 화면의 1열 자리가 초록 54% → '이미 열려 있다'며 미끼 버튼을 누르지 않고 빈 화면을 읽어
+# '다음 후보가 없습니다'로 교체를 영구히 멈췄다(재현함). 글자 그림은 배경과 무관하다 — 실측(어제 5쪽·261216d 4쪽, 1·1.1·1.25·
+# 1.33·1.5·2배 늘린 화면 흉내): 열림 0.950~1.000 / 잔디·바다·낚싯대 창·바탕화면 ≤0.125. 문턱은 그 사이 0.6.
+# 기준 그림 = 2026-12-17 스캔 1쪽의 (608,466) 84x26 회색. 탐색 영역은 그 둘레 ±8px.
+REGION_BAIT_TITLE = Rg(600, 458, 100, 42)
+BAIT_TITLE_MIN = 0.6
+_BAIT_TITLE_TPL = "iVBORw0KGgoAAAANSUhEUgAAAFQAAAAaCAAAAAAMUiQBAAAD20lEQVRIDa3BP3DbVADA4d+zLDdxQqqmiRVyl0aFuw545m2Ad+/dQJg7Bk4doYuGF4+UNTomLmjt7rnpKuYsXLi+QBqKTeP8s2s7lh92bdSGo1u+T4RcPxFy/UTI9RMh10+EvNNoMDBWwRb8x6jbY66YY8b0esYuWrwhQqZMr2fsooXp9YxdtDDd454xIKwlx2ZiNBiMAGH3Ti+xbxUHQyxhRlZ6NjD5xeUcGREy1T3um/zicq573Df5xWVOXo4olkDDjfdvAGn7/NIAImdGFXZt+5VBCGNEblQuJf31OTIiZOrFWXk16d20z3rl1WSwPnyRlr8sMfbkcXd+Q8DZ34VVJjotYnysOwa0B5pAqoO1JTIiZOrZIJBKMxZIdbDWOfv4AY0mVEv44s4cNNuVGhNJRIxP/idA1UHpQCrtOmREyNR+GsjtFmM1T2n3pB/IR3uMBfLRnuvA84tKLdmjVE0iYnysT6jxjayWlA6k0q5DRoRM7aeBZEZp9/gykEozVr2//cvKbTjsVGo7u3j1JCLGpzAgxieQSgdSadchI0Km9tNANpqMVUtKu+fd+1W93YLyQ75trb8Hh51KbWcXr55ExPisHxHjE0ilA6m065ARIVP7aSCVZiyQSrs0Td3jtZ+f2Bs2HHYqtZ1dvHoSEeOzfkSMTyCVDqTSrkNGhEz9Ngxko8lYtaT0Un9gKJdXYS/pIhZXChx2KrWdXbx6EhHjY6Xlh1oR4xNIpV2HjAiZOugFkhl1YKcjw7+EyC2scdip1HZ28epJRIwPxR95tOfVm98RSKVdh4wIeW3UPL+9ADVvuwXayn32OW/5OrfJ84tKrZGw+iCJiPERW17jMT+UdnYJpNKuQ0aETKTt09QAgVQaEHywOSpVmw1K1WYD62lhgxenlRoTSUSMz9r3jcfcr2oFgVTadciIkInzY3vFADVvuwVCPMPg1ZMIr55EUFi+SfvlhsdEa48YH2v+Aq+OjzCBVNp1yIiQiXb70y94y1cUXnn1JMKrJ5FwisUc/fZFykRuRIzP4gCTftRs2qM0kEq7DhkRMnF6vLFpDDNCPC0s/eXVkwivnkT5Dxkzg24/NZAvtIjxuWc4Oxkwv3I0DKTSrkNGhEz02xcpbwh72TrytpJIeFtJNLfJFb+aGF/cAzMYCjv/ey+QW3p9kYwImTCDbj81zAi7WBz+2b/baeZGdzstZ5Ur/ujeNbq4wUzrZHXhWWG9QEaE/D9zdnpJ0e5esnDrBld0jl8xf7vITL/dwb65JMiIkHcwl6mwrGEqrLzgCnN5iW0LZsxwiGUL3hAh10+EXL9/AHMpuqgIdifjAAAAAElFTkSuQmCC"
 BAIT_NAME_MIN_1X = 0.93                       # 이름 칸 문턱 — 늘리지 않은 화면(정답 1.000 / 다른 미끼 ≤0.848)
 BAIT_NAME_MIN_SCALED = 0.77                   # 이름 칸 문턱 — 늘린 화면(정답 ≥0.808 / 처음 보는 미끼 ≤0.73)
 BAIT_NAME_GAP = 0.05                          # 1·2위 점수 차 하한(정답은 ≥0.088)
@@ -1067,37 +1080,54 @@ def set_status(key):
 # [5. WGC 백그라운드 캡처 (낚시.py 이식)]
 # ============================================================
 class GameCapture:
-    """WGC로 게임 창을 연속 캡처, 최신 프레임 보관. get_frame_render()가 축소본 반환."""
+    """WGC로 게임 창을 연속 캡처, 최신 프레임 보관. get_frame_render()가 축소본 반환.
+
+    261218a: 마지막 프레임이 **언제** 왔는지 남긴다(frame_age). WGC 는 새 그림이 안 오면(창 최소화 등) 마지막 그림을
+    그대로 두므로, 그것만 보면 몇 시간 전 화면을 지금 화면으로 읽는다 — 감시 루프가 오래된 그림을 판독 실패로 본다.
+    세션이 닫히면(게임 창이 다시 만들어짐 등) is_running 이 False 가 되어 _ensure_watch_capture 가 다시 켠다.
+    콜백은 세션 번호(_gen)를 보고 지난 세션의 늦은 호출을 버린다."""
 
     def __init__(self, window_name):
         self.window_name = window_name
         self._latest = None
+        self._t = None             # 마지막 프레임이 온 시각(monotonic)
         self._lock = threading.Lock()
         self._control = None
         self._running = False
+        self._closed = False
+        self._gen = 0
 
     def start(self):
-        if self._running:
+        if self._running and not self._closed:
             return
+        if self._running:          # 세션이 닫혔다 — 정리하고 새로
+            self.stop()
         if not _WGC_AVAILABLE:
             raise RuntimeError("windows-capture 패키지가 없습니다.")
         cap = WindowsCapture(cursor_capture=False, draw_border=False,
                              window_name=self.window_name)
+        self._gen += 1
+        gen = self._gen
 
         @cap.event
         def on_frame_arrived(frame, capture_control):
             bgr = cv2.cvtColor(frame.frame_buffer, cv2.COLOR_BGRA2BGR)
             with self._lock:
-                self._latest = bgr
+                if gen == self._gen:
+                    self._latest = bgr
+                    self._t = time.monotonic()
 
         @cap.event
         def on_closed():
-            pass
+            if gen == self._gen:
+                self._closed = True
 
+        self._closed = False
         self._control = cap.start_free_threaded()
         self._running = True
 
     def stop(self):
+        self._gen += 1
         if self._control is not None:
             try:
                 self._control.stop()
@@ -1105,12 +1135,20 @@ class GameCapture:
                 pass
         self._control = None
         self._running = False
+        self._closed = False
         with self._lock:
             self._latest = None
+            self._t = None
 
     @property
     def is_running(self):
-        return self._running
+        return self._running and not self._closed
+
+    def frame_age(self):
+        """마지막 프레임이 온 지 몇 초인가. 아직 한 장도 안 왔으면 None."""
+        with self._lock:
+            t = self._t
+        return None if t is None else time.monotonic() - t
 
     def wait_ready(self, timeout=5.0):
         start = time.time()
@@ -1145,6 +1183,10 @@ class GameCapture:
 
 
 game_capture = None
+# 261218a: 감시 캡처의 마지막 그림이 이보다 오래되면(새 그림이 안 온다 — 창 최소화 등) 그 사이클은 판독 실패로 본다.
+# 게임은 화면이 보이는 동안 계속 그려 그림이 끊임없이 온다(초당 수십 장). 2026-12-17 밤에 살림망을 86분 동안 246/420 으로만
+# 읽으며(실제는 280 까지 찼다) 그 그림의 '낚시 시작'을 보고 재개 클릭을 1,280번 되풀이한 일이 있었다 — 오래된 그림으로 보인다.
+WGC_STALE_SEC = 15.0
 
 
 # ============================================================
@@ -3076,7 +3118,12 @@ def _use_card_and_restart(row, col, cards):
 @_game_locked
 def _resume_fishing():
     """ESC 3번(혹시 떠있을 팝업 정리) -> '낚시 시작' 클릭. is_fishing_active()가
-    False(대기 중)로 확인된 경우에만 호출할 것."""
+    False(대기 중)로 확인된 경우에만 호출할 것.
+    261218a: 먼저 게임 창을 앞으로 부른다 — 안 부르면 ESC·클릭이 그때 앞에 있던 다른 창으로 간다
+    (교체·회수 루틴은 원래 부르고 있었고 이것만 빠져 있었다). 창을 못 찾으면 누르지 않는다."""
+    if not bring_game_to_front(GAME_KEYWORD):
+        print("[경고] 게임 창을 찾지 못해 낚시 재개를 건너뜁니다.")
+        return
     press_esc(delay=0.5)
     press_esc(delay=0.5)
     press_esc(delay=0.5)
@@ -3360,13 +3407,31 @@ def _bait_read_page(bgr):
     return cells
 
 
-def _bait_window_open(bgr=None):
-    """미끼 창이 열려 있는가 — 첫 줄 카드의 초록/분홍 버튼이 하나라도 보이면 열림(바다 배경엔 그 색이 없다)."""
-    bgr = _bait_grab() if bgr is None else bgr
-    if bgr is None:
-        return False
-    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
-    return any(max(_bait_btn_colors(hsv, 0, c)) > 0.3 for c in range(4))
+_bait_title_tpl_cache = None
+
+
+def _bait_title_score():
+    """미끼 창 머리줄 '보유 미끼' 글자 그림과의 일치도(0~1). 화면을 못 잡으면 None.
+    늘린 화면은 _bait_grab 처럼 FHD 크기로 되돌린 뒤 견준다."""
+    global _bait_title_tpl_cache
+    if _bait_title_tpl_cache is None:
+        buf = np.frombuffer(base64.b64decode(_BAIT_TITLE_TPL), np.uint8)
+        _bait_title_tpl_cache = cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+    rgb = _watch_grab_region(REGION_BAIT_TITLE)
+    if rgb is None or not rgb.size:
+        return None
+    w, h = REGION_BAIT_TITLE[2], REGION_BAIT_TITLE[3]
+    if rgb.shape[1] != w or rgb.shape[0] != h:
+        rgb = cv2.resize(rgb, (w, h), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    return float(cv2.matchTemplate(gray, _bait_title_tpl_cache, cv2.TM_CCOEFF_NORMED).max())
+
+
+def _bait_window_open():
+    """미끼 창이 열려 있는가 — 머리줄 '보유 미끼' 글자 그림으로 본다(261218a, 상수 REGION_BAIT_TITLE 머리말).
+    예전(261217a)의 '첫 줄 버튼 자리에 초록/분홍이 보이면 열림'은 잔디 같은 초록 배경을 열린 창으로 오판했다."""
+    sc = _bait_title_score()
+    return sc is not None and sc >= BAIT_TITLE_MIN
 
 
 def _bait_open_list():
@@ -3518,6 +3583,16 @@ def run_bait_swap_routine():
         return False
 
     pages = _bait_scan_pages(want=cands)
+    if not any(c["name"] or c["use"] for cells in pages for c in cells):
+        # 261218a: 아무 미끼도 알아보지 못했다(이름 0·'사용 중' 0) = 판독 실패다. '후보가 없다'로 보고 체인 끝으로 돌리면
+        # 그 뒤로 교체가 영영 멈춘다(2026-12-18 잔디 배경 사고). 자리는 그대로 두고 다음 사이클에 다시 시도한다.
+        _dump_ocr_crop("bait_read", REGION_BAIT_SCAN, f"쪽 {len(pages)}, 머리줄 {_bait_title_score()}")
+        _bait_close_list()
+        print(f" -> [교체 보류] 미끼 창에서 미끼를 하나도 알아보지 못했습니다(읽은 쪽 {len(pages)}) — "
+              "창이 제대로 안 열렸거나 가려진 것 같습니다. 다음 사이클에 다시 시도합니다.")
+        send_report("x,b")
+        set_status("fishing")
+        return False
     best = None                                   # (후보 순위, 이름, 쪽 번호 0~, 칸)
     for p, cells in enumerate(pages):
         for c in cells:
@@ -3832,14 +3907,30 @@ class FishingWorker(threading.Thread):
         est_retry_gap = ESTIMATE_RETRY_SEC
         est_noted = False         # 이번 실패 구간의 예정 안내를 찍었는가
 
+        frozen_noted = False      # 261218a: '그림이 안 바뀐다' 안내를 이번 구간에 찍었는가
+        stop_dumped = False       # 261218a: 이번 정지 구간의 팝업 자리 그림을 남겼는가
+
         while not self.stop_event.is_set():
             _ensure_watch_capture()
 
-            qty = read_tank_quantity()
+            # 261218a: 캡처 그림이 오래됐으면(창 최소화 등으로 새 그림이 안 온다) 이번 사이클은 읽지 않는다 — 오래된 그림의
+            # 수량·버튼을 보고 재개 클릭을 하거나 회수 예정을 늘 새로 잡지 않게. 판독 실패로 처리되어 261216c 자동 회수가 그대로 돈다.
+            age = (game_capture.frame_age()
+                   if game_capture is not None and game_capture.is_running else None)
+            frozen = age is not None and age > WGC_STALE_SEC
+            if frozen and not frozen_noted:
+                print(f"[{time.strftime('%H:%M:%S')}] [화면] 게임 화면 그림이 {age:.0f}초째 새로 오지 않습니다"
+                      f"(창 최소화 등) — 새 그림이 올 때까지 판독 실패로 봅니다.")
+                frozen_noted = True
+            elif not frozen and frozen_noted:
+                print(f"[{time.strftime('%H:%M:%S')}] [화면] 게임 화면 그림이 다시 옵니다 — 판독을 이어 갑니다.")
+                frozen_noted = False
+
+            qty = None if frozen else read_tank_quantity()
             # 기록 + 방송(성공=(cur,mx)/실패=None). 사이클마다 나가므로 제어
             # 측·휴대폰은 요청 없이도 현재 수량을 계속 받는다(note_tank_qty 참고).
             note_tank_qty(qty)
-            minsec = read_min_gain_time()
+            minsec = None if frozen else read_min_gain_time()
 
             # '1초'는 낚싯대 만료 신호지만 **'11초'의 오인식일 수도** 있다
             # (실측 사례는 read_max_gain_time 참고). 만료면 최대 획득 시간도
@@ -3880,6 +3971,7 @@ class FishingWorker(threading.Thread):
                     same_count += 1
                 else:
                     same_qty, same_count = qty, 1
+                    stop_dumped = False
 
                 # --- 낚싯대 교체 트리거 (둘 중 하나면 OR로 발동) ---
                 #  ① 최소·최대 획득 시간이 둘 다 '1초'(= rod_expired) — 교체가
@@ -3968,17 +4060,24 @@ class FishingWorker(threading.Thread):
                     if active is False:
                         print(f" -> [낚시 정지 감지] 살림망 수량이 {same_count}회 연속 "
                               f"동일 + '낚시 시작' 확인 — 재개합니다.")
+                        if not stop_dumped:
+                            # 261218a: 이번 정지의 첫 재개 — 미끼 부족 팝업 자리를 그림으로 남긴다(팝업을 놓쳤는지 나중에 보게)
+                            stop_dumped = True
+                            _dump_ocr_crop("stop_popup", REGION_NO_BAIT, _ocr_region(REGION_NO_BAIT))
                         _resume_fishing()
                         self.stop_event.wait(0.5)
                         continue
             else:
                 fail_streak += 1
                 set_status("parsefail")
-                print(f"[{now}] 수량 파싱 실패({fail_streak}) — "
-                      f"직전 간격 {interval:.0f}초 유지 "
-                      f"(OCR 원문='{_last_tank_ocr}')")
+                if frozen:
+                    print(f"[{now}] 수량 판독 건너뜀({fail_streak}) — 게임 화면 그림이 {age:.0f}초째 그대로")
+                else:
+                    print(f"[{now}] 수량 파싱 실패({fail_streak}) — "
+                          f"직전 간격 {interval:.0f}초 유지 "
+                          f"(OCR 원문='{_last_tank_ocr}')")
                 # 접속 끊김 확인 — GUI에서는 종료하지 않고 '대기'로 전환
-                if _detect_disconnect():
+                if not frozen and _detect_disconnect():
                     print("\n[긴급] 게임이 튕겼습니다")
                     send_report("x,d")
                     set_status("disconnect")
