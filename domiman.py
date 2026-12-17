@@ -227,18 +227,17 @@ SHOT_PNG_LEVEL = 3          # cv2 PNG 압축 레벨. 실측(1920x1080 게임 화
                             # lv1 2.31MB/98ms · lv3 2.18MB/166ms · lv6 2.01MB/512ms
                             # · lv9 1.94MB/3756ms → 크기 이득이 꺾이기 전 지점.
 
-# --- BGOD 켜기(Wake-on-LAN, 261101b — 옛 '예약 종료' 버튼 자리) ---
-# 이 PC가 매직 패킷을 직접 쏘지 않는다. **domiserver에 {"t":"wol"} 한 줄을 보내면
-# 서버가 쏜다** — 서버는 BGOD와 같은 LAN의 다른 PC에서 돌고, 매직 패킷은
-# 브로드캐스트라 LAN 밖(이 PC·휴대폰)에서 쏘면 BGOD에 닿지 않기 때문이다.
-# 깨우는 대상은 **BGOD 한 대뿐**이라 요청에 대상을 싣지 않는다(MAC은 서버 설정이
-# 갖는다 — domiserver.py 의 [WoL] 머리말 참고). 응답 세 가지:
-#   ok{of:"wol"}                    = 서버가 신호를 보냈다(켜졌다는 뜻은 아니다)
-#   error{ref:"wol", code, msg}     = 서버가 거절(설정 없음·송신 실패·연타)
-#   error{code:"bad_frame", msg:"알 수 없는 요청: wol"} = 아직 이 기능이 없는 옛 서버.
-#   옛 서버는 모르는 요청에 오류만 돌려주고 **연결은 끊지 않으므로**, 'B' 프레임처럼
-#   서버 버전을 보고 미리 막을 필요가 없다(serve_conn 실측).
-WOL_REPLY_TIMEOUT = 15.0    # 서버 응답 대기 상한 — 다른 명령의 응답 대기와 같은 값
+# --- 미끼 교체 순서(원격 'L'·'O', 261217a — 옛 'BGOD 켜기' 버튼 자리) ---
+# '미끼 교체' 버튼 = 피제어 PC가 낚시를 끊지 않고 미끼 창을 열어 끝 쪽까지 읽고(BAIT_ALLOWED 17종만)
+# 닫은 뒤, 저장된 순서와 합친 목록을 돌려준다 → 제어 쪽이 순서 창을 띄우고 '저장'하면 순서를 보낸다.
+#   목록 요청: "(대상),L"                → ack "(요청자),Z,L"  (읽기 시작 — 10~20초 걸린다)
+#                                        → 결과 "(요청자),Z,L,ok,(항목);(항목)…"  항목 = 이름:수량:체크:사용중
+#                                          (수량을 못 읽으면 '?', 체크·사용중은 1/0, 목록이 비면 'L,ok,')
+#                                        → 실패 "(요청자),Z,L,fail,(사유)"  사유 off|busy|notready|nowindow|noopen|aborted|error
+#   순서 저장: "(대상),O,(항목);…"       항목 = 이름:체크:사용중(1/0) — 위 목록을 사람이 끌어 바꾼 순서 그대로
+#                                        → "(요청자),Z,O,ok,(체크된 수)" / "(요청자),Z,O,fail"
+# 이름에는 ',' ';' ':' 가 없다(17종 고정 목록). 옛 판(261216f 이하)은 L·O 를 모르고 무시한다 → 제어 쪽은 15초 뒤 '응답 없음'.
+BAIT_LIST_TIMEOUT = 90.0    # ack 뒤 결과가 올 때까지(5쪽 읽기 ≈ 10~20초 + 다른 루틴이 끝나기를 기다리는 시간)
 
 chat_enabled = False                    # 'domichat 메시지' 체크박스와 연동
 MY_ID = ""                              # 로그인 ID(예전 PC 이름 자리)
@@ -259,14 +258,28 @@ def load_config():
         return {}
 
 
+_cfg_lock = threading.Lock()     # 설정 파일 쓰기(메인 스레드·워커 스레드가 함께 쓴다)
+
+
+def save_config_keys(**kw):
+    """설정 파일의 **주어진 키만** 바꿔 저장한다(나머지 키는 그대로).
+    261217a: 미끼 우선순위(bait_order·bait_pos)가 설정에 들어오면서 save_config 도 이 길을 탄다 —
+    예전 save_config 는 ip·id·pc_list 셋만 남기고 파일을 통째로 덮어써, 다른 키가 로그인할 때마다 지워졌다."""
+    with _cfg_lock:
+        cfg = load_config()
+        cfg.update(kw)
+        tmp = CONFIG_PATH + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fp:
+                json.dump(cfg, fp, ensure_ascii=False, indent=2)
+            os.replace(tmp, CONFIG_PATH)
+        except Exception as e:
+            print(f"[경고] 설정 저장 실패: {e}")
+
+
 def save_config(ip, uid, pc_list):
-    """서버 IP·로그인 ID·제어 대상 PC 리스트를 보존."""
-    try:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as fp:
-            json.dump({"ip": ip, "id": uid, "pc_list": pc_list},
-                      fp, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"[경고] 설정 저장 실패: {e}")
+    """서버 IP·로그인 ID·제어 대상 PC 리스트를 보존(다른 키는 그대로 — save_config_keys)."""
+    save_config_keys(ip=ip, id=uid, pc_list=pc_list)
 
 
 class _BLOB(ctypes.Structure):
@@ -678,7 +691,10 @@ def send_report(code):
 # 이렇게 피한다). frozen 상태에서 재시작은 exe(launcher) 자신을 다시 띄우는
 # 것으로 충분 — 재시작된 launcher가 방금 교체된 새 domiman.py를 다시 읽는다.
 # ============================================================
-APP_VERSION = "261216f"
+APP_VERSION = "261217a"
+# 261217a = 미끼 교체 순서(사용자 지정): 'BGOD 켜기' 버튼 → '미끼 교체'(미끼 창을 낚시를 끊지 않고 읽어 17종·수량을 보여 주고
+#   끌어서 순서·체크를 정해 저장 — [8-2] 절), 자동 교체는 저장한 순서의 다음 미끼로(끝까지 쓰면 멈춤), 원격 L·O(머리말 [2]).
+#   이름은 이름 칸 그림 대조(OCR 아님), 게임 조작 잠금(_game_lock), 설정 저장은 키 합치기(save_config_keys).
 # 261216f = 새 설치 프로그램용 첫 판: HIDMaestro 가상 마우스(살림망 회수에만) + 설치 폴더 경로(DOMIMAN_HOME) + ⟳ = 서명된
 #   GitHub Releases 매니페스트(boot\\updater.py). ★리포의 version.txt 는 옛 exe 설치본 채널이라 261216e 에 고정 — 이 판부터
 #   배포는 GitHub Releases 로 한다(C:\\web\\design\\domiman 설치 구현 명세 §3·§9).★
@@ -823,7 +839,7 @@ COORD_BAIT_LIST_BTN = Pt(903, 913, "hud")   # 보유 미끼 리스트 열기(직
 # 창 전체가 화면 가운데라 계열은 예전처럼 popup. **보유 낚싯대 창은 그대로**라 아래 ROD_* 로 갈라 뒀다.
 # (옛 값 — ▶ (1296,565) · ◀ (620,565) · 이름 영역 (640,483,640,202) — 은 지금 ROD_* 와 같다.)
 COORD_BAIT_NEXT_BTN = Pt(1296, 662)
-COORD_BAIT_PREV_BTN = Pt(624, 662)          # 지금 경로에서는 안 쓴다(앞으로만 넘김)
+COORD_BAIT_PREV_BTN = Pt(624, 662)          # 미끼 교체가 앞 쪽의 미끼로 돌아갈 때(261217a)
 REGION_BAIT_NAMES = Rg(640, 579, 640, 202)  # 카드 이름 바 8칸(2행x4열) — 수량 줄('7333 개')도 들어오나 패턴에 안 걸린다
 BAIT_USE_BTNS = [
     [Pt(683, 640), Pt(846, 640), Pt(1009, 640), Pt(1172, 640)],
@@ -831,47 +847,85 @@ BAIT_USE_BTNS = [
 ]
 BAIT_COL_X = (716, 879, 1042, 1205)
 BAIT_NAME_ROW_Y = (599, 756)
-# 대상 미끼(261216d — 사용자: "코드 적용은 '갯지렁이' 키워드 포함"): 이름에 **'갯지렁이'** 가 든 미끼.
-# 2026-12-16 보유 목록(4쪽 27종)에서 걸리는 것: 1쪽 '갯지렁이 훈제 구이'(먹이 — 아래 EXCLUDE 로 뺀다) ·
-# 3쪽 1행2열 **황금 갯지렁이** · 3쪽 2행2열 다이아 갯지렁이 · 4쪽 1행1열 VIP 갯지렁이. 판독은 늘
-# '개지렇미'(갯→개, 이→미) — 그래서 첫 갈래는 '갯'의 실측 오인식(개/켓/것/캠/캣/컷)을 그대로 받는다.
-# '지'는 '기'로도 깨진다(QHD 배율 흉내에서 VIP 갯지렁이 → '개기렇이').
-# 쪽을 앞에서부터 훑어 **처음 걸린 쪽**에서 고르고, 한 쪽에 여럿이면 PREFER(황금)부터 → 지금 목록이면
-# 황금 → (황금이 떨어지면) 다이아 → VIP 순. 뒤 세 갈래는 예전 '황금 갯지렁이' 패턴 그대로(꼬리가 깨져도 받게).
-#
-# --- 아래는 예전(260822c~261101b) '황금 갯지렁이' 전용 패턴의 기록 ---
-# '황금 갯지렁이'를 찾는 패턴. **'갯'을 믿지 않는다(260822c 실측):** 같은 칸을
-# 전처리 5가지로 읽어 보니 '갯'이 **한 번도 맞지 않았다** —
-#   팔금개지렇미 · 활금개지렇미 · 왕금켓지렇이 · 왕금것지렇이 · 활금캠지렇미
-# (개/켓/것/캠). 반면 **'금'은 5번 전부 살아남았다.**
-#
-# 260909a에 보유 미끼 **33종 전체(5페이지)** 를 전처리 5가지로 읽어 오인식을
-# 전수 수집하고(아래 목록) 그것들을 OR로 넓혔다. 목표 칸의 실제 판독은
-#   '항금캠지렇이' · '활금것지렇미' · 'n금캠지렇미'(x2) · '창급것지꼬이'
-# 로, '금'조차 '급'으로 깨지고 꼬리가 '지꼬'까지 간다. 세 갈래를 OR로 두어
-# **어느 한 조각이 깨져도 다른 갈래가 받는다**(실측 5/5 · 오검출 0):
-#   ① [금급].?지[렁렇령런랑]      — '금/급' + 0~1글자 + '지렁'꼴 (주력)
-#   ② [금급][캠켓것개캣컷][지찌]   — 꼬리가 '지꼬'처럼 깨진 경우
-#   ③ [활왕항팔창황][금급]        — '황금' 두 글자만으로 (꼬리 판독 불필요)
-#
-# **'갯지렁'류를 OR에 넣지 말 것(260909a 실측, 함정):** 보유 목록에는
-# '갯지렁이 훈제 구이'(1페이지)와 '다이아 갯지렁이'(4페이지)가 **따로 있어**,
-# 옛 패턴 `[갯개]지[렁렇령]`을 쓰면 이 둘이 프로덕션 경로에서 4/5·4/5로
-# 걸린다. 미끼 교체는 페이지를 순서대로 훑어 **처음 걸린 칸을 쓰므로**
-# 1페이지의 훈제구이를 집어 조용히 엉뚱한 미끼를 쓰게 된다.
-# 같은 이유로 `금.{0,2}`처럼 사이를 2글자까지 벌리는 것도 되돌리지 말 것 —
-# '레볼루션 지렁이'가 '허금루선지렇미'로 읽혀 걸린다(사이를 1글자로 조이면
-# 목표 적중은 그대로면서 이 오검출이 사라진다).
-#
-# 261216d: 위 경고대로 '갯지렁'을 넣으면 훈제 구이가 1쪽에서 먼저 걸린다 — 그래서 넣되 **같은 칸에
-# '훈제'·'구이' 꼴이 읽히면 그 칸을 버린다**(EXCLUDE, 실측 판독 '개지렇미문제구미'·'개지렇미눈제구미').
-# 칸 단위로 버리는 이유: 이름이 상자 둘로 갈려 읽혀도('개지렇미' + '문제구미') 빠져나가지 않게.
-BAIT_PREFER_PATTERN = (r"[금급].?지[렁렇령런랑]"
-                       r"|[금급][캠켓것개캣컷][지찌]"
-                       r"|[활왕항팔창황][금급]")
-BAIT_TARGET_PATTERN = r"[갯개켓것캠캣컷][지찌기][렁렇령런랑]|" + BAIT_PREFER_PATTERN
-BAIT_EXCLUDE_PATTERN = r"[훈문눈운분][제재]|[제재][구국][이미]"
-BAIT_MAX_PAGE_MOVES = 4     # 지금 목록은 4쪽(3번 넘김) — 마지막 쪽에서 ▶ 는 흐려져 눌러도 그대로다
+# --- 미끼 교체 순서(261217a — 사용자 지정 우선순위) ---
+# 예전(261216d)엔 이름에 '갯지렁이'가 든 미끼를 OCR 패턴으로 찾았다. 이제는 **사용자가 정한 순서**대로 바꾼다:
+# '미끼 교체' 버튼 → 미끼 창을 끝 쪽까지 읽어 아래 17종과 수량을 보여 주고 → 사람이 체크·순서를 정해 '저장'.
+# 교체 대상은 이 17종뿐이다(사용자: "나머지 지렁이도 많지만 최적화를 위해 이것만"). 표기는 사용자가 준 그대로
+# ('유기농 밭지렁이' — 화면 글자는 '발지렁이'처럼 보인다. 그림으로 찾으므로 표기는 이름표일 뿐이다).
+BAIT_ALLOWED = ("삼각 주먹떡밥", "크릴 새우 필라프", "갯지렁이 훈제 구이", "황제 지렁이", "장군 지렁이",
+                "여왕 지렁이", "승리의 지렁이", "별빛 지렁이", "선샤인 지렁이", "황금 갯지렁이",
+                "해왕강림 지렁이", "무지개 왕관 지렁이", "다이아 갯지렁이", "유기농 밭지렁이",
+                "오션 헤븐 지렁이", "아우로라 지렁이", "프로페서 지렁이")
+# **이름은 OCR 이 아니라 이름 칸 그림으로 가린다(261217a 실측):** 이름 칸은 고정 글꼴·단색 바탕이라 같은 미끼면
+# 픽셀까지 같다. 기준 그림 = 아래 _BAIT_NAME_TPL(124x14 회색 PNG) — 17종 **+ 구별용 19종**(그날 가진 목록 밖 미끼).
+# 구별용을 넣는 이유: 화면을 늘려 그린 PC(QHD 늘림·고배율)에서는 잘라 FHD 로 되돌린 그림이 반 픽셀쯤 어긋나 정답 점수가
+# 0.81 까지 내려가는데, 목록 밖 미끼(챔피언 → 선샤인 0.848)가 그보다 높을 수 있다. 목록 밖 미끼도 자기 그림이 있으면 거기에
+# 1위로 붙어 17종으로 새지 않는다. 판정 = **1위가 17종 + 점수 ≥ 문턱(1배 0.93 / 늘린 화면 0.77) + 2위와 차 ≥ 0.05.**
+# 실측(오늘 36칸 + 하루 전 27칸, 1·1.1·1.2·1.25·1.33·1.5·2배): 1위 31/31 전부 정답, 정답 점수 최저 1배 1.000 / 늘린 화면 0.808,
+# 2위와 차 최저 0.088, 처음 보는 미끼(VIP 갯지렁이 → 황금 0.64~0.73)는 문턱에서 걸러져 오판 0·놓침 0.
+# 같은 화면을 easyocr 로 읽으면 33/36 만 가려지고 3칸은 1·2위가 동점이었다('핑계지렇미'=황제처럼 글자가 하나도 안 겹친다).
+# 수량도 고정 글꼴(숫자 5x8, 1픽셀 간격)이라 비트 무늬로 읽는다(_BAIT_DIGIT_PAT) — 36칸 모두 정확. 늘린 화면이라 무늬가
+# 어긋나면 가장 가까운 무늬, 그래도 안 되면 그 칸만 easyocr. 시험·만든 도구: C:\web\tools\domiman-quiztest\work\bait261217\
+REGION_BAIT_SCAN = Rg(632, 586, 656, 224)     # 카드 8칸의 이름 바·수량 줄·버튼 줄(y 586~810)
+BAIT_CNT_ROW_Y = (618, 775)                   # 수량 줄('232 개') 중심 y — 이름 바 아래 19px
+BAIT_NAME_MIN_1X = 0.93                       # 이름 칸 문턱 — 늘리지 않은 화면(정답 1.000 / 다른 미끼 ≤0.848)
+BAIT_NAME_MIN_SCALED = 0.77                   # 이름 칸 문턱 — 늘린 화면(정답 ≥0.808 / 처음 보는 미끼 ≤0.73)
+BAIT_NAME_GAP = 0.05                          # 1·2위 점수 차 하한(정답은 ≥0.088)
+BAIT_NAME_MIN_OCR = 0.66                      # 늘린 화면에서 0.66~0.77 이면 그 칸만 easyocr 로 읽어 그림 1위와 같을 때만 받는다
+                                              # (반 픽셀 넘게 어긋난 흉내에서 정답이 0.72~0.77 로 떨어진 칸이 있었다)
+BAIT_SCAN_MAX_PAGES = 10                      # 안전 상한(2026-12-17 목록은 5쪽)
+# --- 자동 생성: tools\domiman-quiztest\work\bait261217\build_tpl.py (2026-12-17 서버 PC FHD 스캔) ---
+# 17종(BAIT_ALLOWED) + 구별용 19종(그날 가진 목록 밖 미끼 — 목록 밖 칸이 17종으로 잘못 붙지 않게)
+_BAIT_NAME_TPL = {
+    "삼각 주먹떡밥": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAu0lEQVQ4y91UWw6EIAxEs7eds/g59xWxhW6DqQubmOiH0AdMmQ4sW3ruWx/ETp8gDsoPeaTYJXAOEsmjZiIRkgi2/BHw+mkRxlaTtZQI7VfaYY7pSTFuwC3Jnuul98BBCt+1BaYhBp3fpBQPmzFC+wFHJRJ2M5QJYTj/t+AEjhXNne6swHgh9ZRpitq/bHHHe7vAVXFxT+bUTic6dsQPl6kSmb7nnujeSUyEXh2YemSGny8iEnvU8xe/7TtLFEXLKQMAIAAAAABJRU5ErkJggg==",
+    "크릴 새우 필라프": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAuElEQVQ4y+WUQQ6AIAwE0fDbfYvH/a8BAhQoUOPBgx4MdKkts+Bxue+e88PazuthxDfziA4sUpikKfIikRIUpDBKfl1lKc5cJ42g5qLRiNIiZfj5zjsIfMEWnDW/xj7ftJqCB6sN2CNNBV72V0psdRoa32PX6hKKBNXvCGTSht+4Jb9ZD1ZrDftDuujdXJyyfaoyOEB57bncVPCPkgaxAtUdBqwI+K3PhLxtrI4PSdUgmqi747f/9hv2hkaZe2OyZwAAAABJRU5ErkJggg==",
+    "갯지렁이 훈제 구이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAyElEQVQ4y+WUwRKDMAhEsdO/5Vt6fP+rDaaBFDra6YyHeogxLLsJWVwect1zu1Bb7vOCiiCK0qbb85o+X3SETXsOPbXj/bekOam4wzDQOInIon3A8BqoHH5WzsT9pqeCaIakYv6m7DvlJNTIEa2wlLs+abhxCuUQFzCVOmU7ZDjKSvDpgigiOWFpODNPtC5SqDsr7k2SRU7c+b7ZkFkfnd/1udGNHnMNZmPwV6j4Fi1MkuTk4u3YaC89b5dO2hhYoFJPV5e//bev4nRU1FnspA0AAAAASUVORK5CYII=",
+    "황제 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAn0lEQVQ4y+VUQQ6AIAwbxt/2LR77XzNEHCTIjBAPkoAbkHWlm2GT78byIbasrltgmtGjmnH7ctVMl9Q+zdfgiDOGooZEPuGFQMlw8CH7wJVZP5jSxYRnJwpiTWGEgvEFR7MKC0hMLjij+e3rVIkN0tx8wEr97FOeo7tarcWqSARzwEHTQbXKNA12rIQ3CWe1J1KUoqFoVUG90x/ht//2HVTeO5c3dhedAAAAAElFTkSuQmCC",
+    "장군 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAmklEQVQ4y91UQQrAIAzT4W/zlh3z36FS1OlcRYewHaRqSWITZk+z7zs2chv33oKwEkx1fYN4LE1STpMzw4mF7LMbpmPomHXkAtsH9M/F+rF7Vk/MQkpLHg2We05xXLAhQkDdfGc8DwtLZ+9NyJO4cOymA8wUvnF2p41bK3TFDt+QN1yon54UEloR9hwbOxoCsjDyYSwT5L/8t18UoDqOeWf3HgAAAABJRU5ErkJggg==",
+    "여왕 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAm0lEQVQ4y+WUSw6AIAxER8Nt5ywu575+QGkNRIwSF7IgNDR9nbYwTPhujR+yERp8CGjZ5Y/RWpZWcz2WnZ7BmSPRB1U2hJrTQ+VZ5EV52KHsSSRieKPxVJ7k1G3gtLGhA8neA+dqy4x2WdEm9TKcKAfX3gHhPv1ez1MSso126b0OF884C5V5YHEXW5MITaorrbXDZ26a5Q+//dtnm/A4Aol1K5cAAAAASUVORK5CYII=",
+    "승리의 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAn0lEQVQ4y+VUWw6AIAwD4217Fj97X3kpAqKDYPhwCc7JspayqTc1z5aJ2Gp9zQC9M4shQnwNO+aDDetJXeAwVW0Rtw4eaVHGoJ7UAe5w6Z3I7HExSHYmTsmuiApDwHFhgcgFKR8Q/KDhWPTdsxJeco7qdlm18+hsuqZVMmeZqridxRay4jkvFWXJgZcB88+8MTrAS8hKY1CeH03/9t++A7aCPO1K9zr5AAAAAElFTkSuQmCC",
+    "별빛 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAApUlEQVQ4y+VUWw6AIAwbhtvuLH72vgoDHeJjBI0mLlErM+s6im6k92Kgb5OzXFzCmIkhqwGkjILn4cnMTlVFEGOBlF/CY1nvJpdinOFhh+DGsXvjd1d1o1QQ300eBCXFCSpK23z7xr4D6w5P0n2GWwvPWnU3WTqond2qnGVXk/GhNrpoEU8oB9bDVW4z1AGT+9YYx+HGprmzWA+10yvlBiu63/7bJ+RnOqu1Ep0HAAAAAElFTkSuQmCC",
+    "선샤인 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAo0lEQVQ4y+WUawrEIAyE49Lbzln687vv4tq61ke1RejCBtRogpNJom615+RlPwyuOCWqpHj62fkDbWrdqSrLjYBFGJvw3WDRkjndBVeBfOqLhlksPZKCAzy9nBimWQ0XiahJSRfIXmDumVAk2mNxEilzwDncxd5ElKCkRWFWzbMmTnRqLaiJ4A2CTUtYQrX6Qbh15J2RpUKV7CYWBl+m+9u//Q01Kz+SKYjE5AAAAABJRU5ErkJggg==",
+    "황금 갯지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAArElEQVQ4y+VUWwqAMAyb4m1zFj9zX7FjW9zEDin4oTDs2tI0fWzZ03ff+iF22jwHMJ8Eu7KoTxE0azYUUfyL+A4cdiiwJRhVrAhsHvCQXfCTzlME3CiIqLITymbg0gOZmQlBPc/ha2drEzSP3PrwgZOes7fwKdUIcMoPo4r1BlVPo3tlRxcSI/tLzREIDt6MWbO1HQM7f8JPYpuct2GvjLYtg46E+E/QX377th9ZcklYn++YNQAAAABJRU5ErkJggg==",
+    "해왕강림 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAvUlEQVQ4y+VUSQ6EMAwLaH7rt3D0f2EKVdyWdBhA4gAno7hxFrfDZM9944Pa9okCMBoIJrhg+8IFKUyUTE//FUmO/iXufPhxWgElq5ehJHSUY3H8nhmKCqsIcWHsLGap3WCDcUMpwiP1h4YDpBJWg+aeJG4z3Nobtv6RpV2WCKroRA4bzvNQt+GJWflytfpu5Jy42k+mnm+RaBQWwEVxyoTBJr1XY23rzs9etdP3XJeo+0RDZ8vvdj689m2fAcBOUoCHBlU3AAAAAElFTkSuQmCC",
+    "무지개 왕관 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAuklEQVQ4y+VUMRLDMAgjvfxWb+mo/+YaFxticMOUoV4MjoSMzGV7y3Pr9aC27NMJ2kaNiBZScIYK+pwqiKJfPEdBBr8WF2qRUfLKxMipuQItRxMEyrF4dQVVhz2o2X5nETcaO08oKInD0H1JGHV2z9vGhFPrnLm53UToCLkwsCctF4vDXSJpg6u7dg7lh/oe1TVPmU0VLpPOCIeqeNzGpM3FnNNdXt+LNXHm3pn3/A4CJ44DhQLb3/7bDwh/VwCnhLqxAAAAAElFTkSuQmCC",
+    "다이아 갯지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAo0lEQVQ4y+VUWxKAIAikptvuWfrc+/YwhcyMxmn8iBkNEMVdoWGWfjJ2zC3T3QLWQQGDun5yNVrgZmJ3JLUc701u4qHbcT7JWFQ/5S7ejdwvKDiIJtr9kifaoVLQXnCoe5VT+MC+Qs6aF8XlcAt+TTvDFGtOi8+ZfWovN2bdcbxKQ3LDHSEKLj8UtsdMg4X5Gu9Dzic1wSYi9bxevIp8+O2/fQF8D0Lr7wpT4QAAAABJRU5ErkJggg==",
+    "유기농 밭지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAs0lEQVQ4y+VUyw7DIAyjU//W37Kj/7crMJIoIdropB7GgUTgxnmYbs9y33rcyF326Q3Ojd15WVSfBtKOq6kHfLsDL+435O2Dc/ekNsFGKxCFR8KcVh4uYsTvFj41DNxy2yfsUSX0PWPBBXLCh40wHJTg7wRHJ4A+Y8glV9POyRG2lHPFdakLiuvk1EpVDbVVIfAc6JLgoOLIA9SV05auXinSJPZPBD6dJ+106EB5+dvf/tsPW1VG7Tv2P8IAAAAASUVORK5CYII=",
+    "오션 헤븐 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAv0lEQVQ4y+VUQQ6DMAwLE7/1W3b0fxmUrA5Nq4GQOCyHqiSpY+zC9Lbn4vXgbJs7eawLy5a+lAI/D5LzynbCtgrK2dJUt78Oj7g7sFVCTdo2TtKDyjyfPHjzGPQ5OKSb1LeNuC67ioAKRKVAHKVQ3Wi4ODzgrj7CxPPMAvObcMOFo5omqMIDOYeRJGdlZ4uzu8BELyod3uF5DyiqDOZf6unh8CVTdIBJ8codG5CY+1rnIrNXYbiiHcdiTH/7b18A6ZVL7cBV9KsAAAAASUVORK5CYII=",
+    "아우로라 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAq0lEQVQ4y+WUQQ7DIAwEnaq/3bf0OP9tgxJiq0DcUimHckA2Xlh7MSwPu27cLuS2ey8gM14zm128zSqmzAFqYHV9RAGUJZc/mDpTF7BwKIfjIhowjyrvC7KnMMKgKdn7gqQwmObJi8LNchWlF5nEPiMn8lI7bqd6ZyRzNVnZ5ROhrzwxH35CTuauA0CT5Ki1XVZfeENc3AM7uoUvKudskW5vuLzG5S9/+7c/Ab2JQ0EfOB/QAAAAAElFTkSuQmCC",
+    "프로페서 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAr0lEQVQ4y+WUzRLCIAyEU4e33WfxuO/r2J+wREyp1enBHmgyCXwJLEx3u+67Xci28i6A5Uc3xQLnDG5DG8GSjHUCa9IwnNF8rkApK6Y7QWpCQs7gOhFeApisJZtGnNr2UEZ6Np10Gn4hODgDRgoS3xQcvAuoCnYhRNDMcTj7amop7Lq0QXr59I6GchoXJ+GQrjef81lgt/X6DBBpEWX0mldTFMA2wpdDz9uf/vZtfwDzZ0RtE0twVgAAAABJRU5ErkJggg==",
+    "혼돈의 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAoUlEQVQ4y+VUQQ6AIAybxt/2LR77X6OAbEYcEBIOepiDLetoB8su8751IrZsbgaYnMsyeMyBuH8uITlikzrAkYwpA1uUecHcLDxkF5xVNWy3xDDaGdiTuyhdiSgYpTkVp+CjoQTZwE2X5lp+fvHkkNOi+Zv7QQ+lBX2rvGdm2os5McZh97zIB16OHn6nfQ5GB7ga8eK0U20r0SuOv/z2bT8AwoE+w3XSy5EAAAAASUVORK5CYII=",
+    "범생이 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAApElEQVQ4y+WUawqEMAyEo3jbOcv+nPvu1qbtWiOjIigYiORFvjQtDh+7T0Z7LBxZURxkE/CEuZcCcLNklkWhTCbp6yCzurA5tJrpis7AUwcU5K8XTA5L7F77pEv+kaLzfFQ94j54YrH23SLPOzkjeu3+daUcVtUcfnCsNjeg7Ie94s4bNvcPFrwI4Uq4eAn90duEQdFhOKL75Ho5FEWhDK/9t38BFyo9dZv4SakAAAAASUVORK5CYII=",
+    "탐험가 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAp0lEQVQ4y+VUUQ6FIAxD4217lvfZ+zqzYTZAMcqLH5ooHasrG4Ppl9575he103LuhrxMoEIZNqiTOmscmSg9CKQb4v5XBgRv7obzoKd8NXOJgnIFh/xMfV525mFLr5eIpcqE0Q0ncQmgLIu68I+G06jMkLugpXjCH1Z2FrAhyoo/5qjlLnbhw+5HY6C4aUWIOjrdAdOvbdMjcTQgG+tj3ST9zKfP3u0rtvNCLJxZ9XsAAAAASUVORK5CYII=",
+    "무당 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAlUlEQVQ4y+WUQQ6AIAwEi+G3fYvH/a+RGmiomBJQDnKRpqSzuxHCTuvWtpBN0XGG5YNrC2LoBs5SGtLhsh2HJ2waXw0sMkSZFOwje+E2C9zFA34h9kYUVg6I58PzSPEGhfTlOwDHk+WGrFlw1uSaka2D+unRZzxfLpCptEZ88MORtV5kgb0iYi9K+4MqVMdtP/z2bT8AFlAxmTc1Bh4AAAAASUVORK5CYII=",
+    "선무당 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAApklEQVQ4y+VUWxKAIAikxttylj73vtUQCqVpZdNHfvhgHRZYcZjouzF+yE2hgjPiJAbdQqwRwHoUIN7X7V1yM6BMO4cpDEJCucbcRs6nVTncBfcqOy/VRIke+XBA3Elz0dJXQHKDi/CFB7c6Vc84S7kQ1iNyJF9sbXuOmDroCnto6DSCf8jb6k9WG/TSvLENTYOpWvUgQs1pro5eWqONRRrSH377t8+rFD+C8m2GSQAAAABJRU5ErkJggg==",
+    "페스티벌 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAuElEQVQ4y+WUURKDIAxEY8fb7ln6ufe1AiVJCailM35URxQSfMkSWJ5y3/W4kS1rZxypJVi61GGmXnmsofhnn2yBfl6AU/9oQ6IPD8a/2qiOGJAH8NccM8t1lLFnHqtGzMj+mXBDJ4o8EsoTh3UBjveLGabrWRdG+ZE4M/CinYWxKcneNP5K9n5J2nKqqVNO0r+Hi0vQaY5JONItbsPRKRrUP6xlb/tVeXafs9H6oCJMiOP0l7892zelLUnDElK0ngAAAABJRU5ErkJggg==",
+    "언더월드 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAuklEQVQ4y91UWw7EIAikm73tnKWfc99tNSi+0KZNmqxJDSI4zBTddnlvfF7Elu9oAyI8ZkbzsNVUb3CHpVmcOzG8jV8HR84xqdGL2p2L03JM6gjZY57pWIjAhPDVhExDFsBZwyN8nGCzl3oZvBGBerIkckyQ4FMNFwVuRIC2k8hQgFgV78hOx9vnmKj7tS1dNXZPGLEq6sFd8L6MGQOtRCzu5jnXP68a2z5rsZIbfElNEAeyLIH/+9v+A8hcR89T08TaAAAAAElFTkSuQmCC",
+    "감수성이 풍부한 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAA4UlEQVQ4y+VUQRKEIAzDnf62b9lj/rtIWZpC0b15WGcErWkKafB4l+eu14O1i7RR6406wYLf2R5sCICWYDk9loAMg/OV+QkkE8nmUkQAKKAeDTnwDOJnJkkKVeoyNNBb8dBXoNkKXKmEScqkcKvbJ4VFMjJdxDrBmmvYIiuT8GerG4RC3o3QAcI3uDvmspVuOOwq7FR0CO5t7QtMivN2mVc35dlAHoMunlOwUshld7Nw0+gUJXvXse/g6tjooNWm+LDshW5YiG/9MLbueGaSuYubVuGXJvbThNUyOdPxt//2D1kgbn72WkLVAAAAAElFTkSuQmCC",
+    "은하수 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAqElEQVQ4y+VUQRKAIAjEpt/uWzruf9OyjCLJxpkOedBmwRZYMEzy3Ro+5JbRsSNtzF/xBDNO7SJMCKQ4af835OvdZb/9CwsDS1jwmB9krtPbIkBM1IwmpYteZedWdiqGBTDoc4nQSXMlLRXGQunV9xU5tK6ujoTUuqONnCaEi3lPndLC/qjbjZCOo0ZzNDtorirKipWn0az7N3S7OHN+aEKckdoKv33bZ+ZTPkHBZiwfAAAAAElFTkSuQmCC",
+    "어둠에 물든 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAwklEQVQ4y+VUSQ4DIQzLVP2t39Kj/1tmUTZCVVClOZTDiIRMTByH7SX3rceN2PLsPBBh+/Lay2G2HZvv9OqBpCAz9kCIZfJJP4DDBVkwmP402OxXm3aIArms/HdrLxdztPsyAqMhLbSicRBPJmbB4cnNzshohnXCWBCc6H0RGhwoxKXBLqjjjYu0U0qZWMqD9aJZDHde7Dl0SOrGsFd7sDALTo+mA0XIGGNUOuhFyW8qZ6kxDucgqp1+j+xJa/vbt/0NhilOw5ZdA6cAAAAASUVORK5CYII=",
+    "레볼루션 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAwklEQVQ4y+WUSw7DIAxEnaq3nbN0OfdNIfIvH2qVSlk0C0SMyRuPIctL7nseN7LleRGHCAUE25yiI/oixQO0/LbQXrFlaD49qQpPWxDDgZgWLBg0YUAewJMQBK5PN+SFa5ixfWeDuetltJ6cInrOuawqHKYeOtAqonUYUcvPDtyelJpuCfzQpXnbXQNcA4+6VAqlSC8duI7tpcbLlfDJA0zCifDh95SlWxFvojaOX1TOJATHUvKJiDaEpo81L3/7b18BfchRF4WIZhgAAAAASUVORK5CYII=",
+    "혼이 나간 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAp0lEQVQ4y+WUQQ6EMAhF0XhbzuLy3VdnOirFFjuNiQtZQOqXfPjQDrM8Z+OD3DJVEeUXRTAn9rACGfL1eCRPbyHXzZFoiqlIhnAccFXyV+fESZf2aVf7ZSfJdUXiurefEe1eOGJuPRaAnVJvWTgz82ptK04gW4twtZk3GAVSLETnzJt2zavupaP/npc3L1YUc8GSDxd3iqYmnIko/rQFTiVG7Q+vfdsX9SZDqnYXTu8AAAAASUVORK5CYII=",
+    "우주 여행자 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAzElEQVQ4y+VUSRLEIAg0U/623zLH/u9oVASDpswlh/FggTZbgx7f8N76vBg7xOsR8kaRqlzUJIJVAquYIaAyDnJT8cp0Hbwgzt3i0VXlhNalUinOtOlN5TaTwQaWm7VxpuB5z1PkwZyFEQZhfGGcwORWcCKvk7PCPTDJqVEKNR9NfTpwHAQ6+V1PfdS6O9Gd9To6jmP0A0p2di5EZbiJHr261UyPM9pSwgRgVOwGny9NtnqP89I7yOvTXnDzuqUo2hutqqb75R9/+7f/AE4WXbvEPqcJAAAAAElFTkSuQmCC",
+    "데저트 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAn0lEQVQ4y+VUQQ6AIAybxt/2LR77XxVUNhRQAvEgJmSlsGZlOMzy3Rg/1JYpT0OEWD8XiQP78gbOPQcDv+o2IYR14uooFbAZFcNAoqRcrjxtSKj84lQr2xODOacoaNVwwJkYAUSS6NJwUR07YMp2T7CH7TSNdctQ3qg/Fk93rmHQTpwwmcwrNyJUD8zP0dGaymmjW1cVoy/9QfnDb//tC4fsO5eLluZkAAAAAElFTkSuQmCC",
+    "라스트 카오스 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAx0lEQVQ4y+VUyxKEIAwrO/xtvsVj/nfVcUsfAurFwzrjiCVt2rRQFnnv+bzILbUtsb5cPzx+aez7TgLBbDS8emwWi4eL78npI0gOGkBHBtmFzWjwYATXniQgeFK5zPHBvkkwlz3W+4vGK+0z+KwbBVNyqErYF0QmhglK7XnE92QYDBy1TW2lohkTdEu8OCeExEC8Os+PwwnsOcElxKfk97kdBJfIjUIwh8YLYMYA7dwjq0RzwNqI+CTKIk9UvQGKlRvX8rd3+xcTEVg2AtY92AAAAABJRU5ErkJggg==",
+    "애니빌 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAApElEQVQ4y+VUbQ6AIAil5m05Sz/ffZN0DfEjK1ttUZQS+HhgTgu9JzN9F5zZq79o0/iKyruPSLDKIH5Rw5q4Njbkzs3JTPkgxMTQYmw/eEVQZeTN4O513NAmblRBPBDcriXckEAe1fcGeFZItD3xaNnZprBTB51Bv7rh5AeEanSS1xhwX0YUKio9h3GESkSedmNcYI7yMBwputTIUuygP/32bF8BwFk3CorXjOoAAAAASUVORK5CYII=",
+    "도슨트 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAoklEQVQ4y+VUWw6AIAwD4217Fj97XxXQMeShZokf+rG4DtO1bvjFffdMH3K7eVBHiEwJq2hM9iIiGs5BXl+S17/VKCWnFDFivqFcmUAktUp5YRRhZntOHUQGSvaMooMNOU+NdC21G+XI35fKzx8KQbKWqr3S3HY2k2PUpUBr8vboqgLsyHEEXndfocwWLEZi3IRfHqxaV1XiLc50R9H/9m5fAf7+OI5eNTGIAAAAAElFTkSuQmCC",
+    "꽃기사 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAp0lEQVQ4y+VUWw6AIAybxtv2LH72voLyGCQwMCR+aCIK1JZ2yHbKd9f+obYc3Vm4m65heHUP3uOMTQB5WAWCwr8Sv/kYORtMzOMKBEvZFPffgxZHGRWxKPbHy4T2A8eymqfQyzh00Weymap57as5KxIj56rYG7um8pq6lBn1w9xA4Z9Rq0AnECwUZyoohAPW8zFA2IswndPTsCBi6U53VdEH7G+/PdsvGupEgo9eThIAAAAASUVORK5CYII=",
+    "챔피언 지렁이": "iVBORw0KGgoAAAANSUhEUgAAAHwAAAAOCAAAAADInyeoAAAAp0lEQVQ4y+VUQQ6AMAhD42/7Fo/9r8p0YQo6lyUe1IyAnTR0sGGW757xQ26Z7mGIEOurnmiwf10t854D2dwDKTe1kNPxNCEskgNKRvDE/EgOa1kkQ6xUJ9mZKOFDDjcjpKXhUFMHXhT7RnZ6KhJFC5yQCGuQXRfDNsyktAi7jZqTLVGxiOwPnchTHujCzezQDFiy8dnUk8OTeu8DKzUvh15R/vDbu30BAllA2OmfQc4AAAAASUVORK5CYII=",
+}
+_BAIT_DIGIT_PAT = {
+    ".###./#...#/#...#/#...#/#...#/#...#/#...#/.###.": "0",
+    "..#/###/..#/..#/..#/..#/..#/..#": "1",
+    ".###./#...#/#...#/...#./..#../.#.../#..../#####": "2",
+    ".###./#...#/....#/.###./....#/....#/#...#/.###.": "3",
+    "..##./..##./.#.#./.#.#./#..#./#####/...#./...#.": "4",
+    "#####/#..../#..../####./....#/....#/#...#/.###.": "5",
+    ".###./#...#/#..../####./#...#/#...#/#...#/.###.": "6",
+    "#####/....#/...#./...#./...#./..#../..#../..#..": "7",
+    ".###./#...#/#...#/.###./#...#/#...#/#...#/.###.": "8",
+    ".###./#...#/#...#/#...#/.####/....#/#...#/.###.": "9",
+}
 
 # --- 낚싯대 자동 교체 ---
 COORD_ROD_LIST_BTN = Pt(814, 917, "hud")    # 보유 낚싯대 리스트 열기(직접 진입, 실측)
@@ -966,6 +1020,19 @@ STATUS_TEXT = {
     "noresp":     "강태공이 의식을 잃었습니다.",
     # 엑셀에 없는 추가분 — 원격 스크린샷을 기다리는 동안 표시(제어 PC 전용)
     "shot":       "강태공이 사진을 찍고 있습니다.",
+    # 261217a — '미끼 교체' 버튼으로 미끼 창을 읽는 동안(로컬)·목록을 기다리는 동안(제어 PC)
+    "baitscan":   "강태공이 미끼 상자를 살펴봅니다.",
+}
+
+# 미끼 목록 읽기 실패 사유(원격 'L,fail,사유'와 같은 낱말) -> 안내 문구
+BAIT_FAIL_TEXT = {
+    "off": "'미끼 자동교체'가 꺼져 있습니다",
+    "busy": "이미 미끼 창을 읽는 중입니다",
+    "notready": "OCR·해상도가 아직 준비되지 않았습니다",
+    "nowindow": "게임 창을 찾지 못했습니다",
+    "noopen": "미끼 창이 열리지 않았습니다",
+    "aborted": "중지 요청으로 멈췄습니다",
+    "error": "오류가 났습니다(로그 참고)",
 }
 
 # 원격 보고(,Z,F,*) -> 로그 문구/상태 변환표. {name}=제어 중인 PC 이름.
@@ -1465,6 +1532,24 @@ def abort_sleep(sec):
         raise RoutineAborted()
 
 
+# --- 게임 조작 잠금 (261217a) ---
+# '미끼 교체' 버튼의 미끼 창 읽기는 감시 워커와 **따로 도는 스레드**다(낚시를 끊지 않고 누를 수 있어야 한다 — 사용자).
+# 그 사이 워커가 회수·교체·재개 클릭을 넣으면 서로의 창을 닫거나 엉뚱한 칸을 누른다. 그래서 게임에 클릭·키를
+# 넣는 루틴은 이 잠금을 잡고 돈다 — 한쪽이 끝나야 다른 쪽이 시작한다. RLock 인 이유: 낚싯대 교체가 회수 루틴을
+# 부르는 것처럼 잠금을 잡은 루틴이 또 잠금 루틴을 부른다. **메인(tkinter) 스레드에서는 잡지 말 것**(창이 언다).
+_game_lock = threading.RLock()
+
+
+def _game_locked(fn):
+    def wrapper(*args, **kwargs):
+        with _game_lock:
+            return fn(*args, **kwargs)
+    wrapper.__name__ = fn.__name__
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
+@_game_locked
 def reset_to_base_state():
     """'시작'을 누를 때 화면을 기본 상태로 되돌린다.
 
@@ -2988,6 +3073,7 @@ def _use_card_and_restart(row, col, cards):
     click_real(COORD_FISHING_BTN)
 
 
+@_game_locked
 def _resume_fishing():
     """ESC 3번(혹시 떠있을 팝업 정리) -> '낚시 시작' 클릭. is_fishing_active()가
     False(대기 중)로 확인된 경우에만 호출할 것."""
@@ -2998,48 +3084,484 @@ def _resume_fishing():
 
 
 # ============================================================
+# [8-2. 미끼 교체 순서 (261217a)]
+# ------------------------------------------------------------
+# 사용자 규칙(2026-12-17):
+#  · '미끼 교체' 버튼(옛 'BGOD 켜기' 자리, '미끼 자동교체'가 체크돼 있어야 눌린다)을 누르면 **낚시를 끊지 않고**
+#    미끼 창만 열어 끝 쪽까지 읽고 닫는다 → BAIT_ALLOWED 17종과 수량을 창에 보여 준다.
+#  · 목록 순서: 1번 = 지금 '사용 중'인 미끼(체크), 다음 = 전에 저장한 순서에서 체크해 둔 것(체크, 그 순서),
+#    나머지 = 쪽 순서(체크 안 함). 사용 중인 미끼가 없거나 17종 밖이면 1번 고정이 없다.
+#  · 끌어서 순서를 바꾸고 체크한 것만 교체 대상. '저장'해야 적용, '취소'는 그대로. 목록·수량은 버튼을 누를 때만 새로 읽는다.
+#  · 한 번도 저장하지 않았으면 '미끼 자동교체'가 켜져 있어도 교체하지 않는다.
+#  · 교체는 '미끼가 부족합니다'로 낚시가 멈췄을 때만. 체크한 순서의 **다음** 미끼로 — 마지막까지 다 쓰면 그 뒤로는
+#    미끼 부족을 감지해도 교체하지 않는다(BAIT_POS 가 체인 끝).
+# 상태: BAIT_ORDER = [[이름, 체크], …] 저장된 순서(None = 지정 안 함) · BAIT_POS = 체크된 것만 모은 체인 안에서
+#       지금 쓰는 미끼의 자리(-1 = 체인 밖). 설정 파일의 bait_order·bait_pos 에 남는다(재시작해도 이어진다).
+BAIT_ORDER = None
+BAIT_POS = -1
+_bait_idle_noted = False         # '교체할 미끼 없음'을 이번 정지 동안 한 번만 알리기
+_bait_tpl_cache = None
+_bait_scaled = False             # 마지막 _bait_grab 이 늘린 화면이었나
+
+
+def _bait_state_load():
+    global BAIT_ORDER, BAIT_POS
+    cfg = load_config()
+    order = cfg.get("bait_order")
+    if isinstance(order, list):
+        clean, seen = [], set()
+        for it in order:
+            if (isinstance(it, (list, tuple)) and len(it) == 2 and it[0] in BAIT_ALLOWED
+                    and it[0] not in seen):
+                clean.append([it[0], bool(it[1])])
+                seen.add(it[0])
+        BAIT_ORDER = clean
+        try:
+            BAIT_POS = int(cfg.get("bait_pos", -1))
+        except (TypeError, ValueError):
+            BAIT_POS = -1
+
+
+def bait_chain():
+    """체크된 미끼만 저장 순서대로. 지정 안 했으면 []."""
+    return [n for n, on in (BAIT_ORDER or []) if on]
+
+
+def bait_next_candidates():
+    """다음에 바꿀 수 있는 미끼(지금 자리 뒤의 체크된 것들)."""
+    chain = bait_chain()
+    return chain[max(BAIT_POS, -1) + 1:]
+
+
+def bait_apply_order(order, in_use):
+    """'저장' — order = [[이름, 체크], …](창의 위→아래), in_use = 그때 '사용 중'인 미끼 이름|None.
+    체인 자리는 사용 중인 미끼가 체인에 있으면 그 자리, 없으면 -1(부족해지면 체인 맨 앞부터)."""
+    global BAIT_ORDER, BAIT_POS, _bait_idle_noted
+    BAIT_ORDER = [[n, bool(on)] for n, on in order if n in BAIT_ALLOWED]
+    chain = bait_chain()
+    BAIT_POS = chain.index(in_use) if in_use in chain else -1
+    _bait_idle_noted = False
+    save_config_keys(bait_order=BAIT_ORDER, bait_pos=BAIT_POS)
+    if chain:
+        print("[미끼 교체] 순서를 저장했습니다: "
+              + " → ".join(f"{i + 1} {n}" for i, n in enumerate(chain))
+              + (f" (지금 {chain[BAIT_POS]})" if BAIT_POS >= 0 else ""))
+    else:
+        print("[미끼 교체] 순서를 저장했습니다 — 체크한 미끼가 없어 자동 교체를 하지 않습니다.")
+
+
+def bait_merge(entries, in_use):
+    """스캔 결과(쪽 순서) + 저장 순서 → 창에 보일 목록 [{name,count,on,use}, …] (사용자 규칙은 이 절 머리말)."""
+    present = [e["name"] for e in entries]
+    count = {e["name"]: e.get("count") for e in entries}
+    first = in_use if in_use in present else None
+    saved_on = [n for n, on in (BAIT_ORDER or []) if on and n in present and n != first]
+    rest = [n for n in present if n != first and n not in saved_on]
+    out = []
+    for n in ([first] if first else []) + saved_on + rest:
+        out.append({"name": n, "count": count.get(n), "on": n == first or n in saved_on, "use": n == first})
+    return out
+
+
+def bait_encode_list(items):
+    """원격 'L,ok,' 뒤 — 이름:수량(?=못 읽음):체크:사용중 을 ';'로."""
+    return ";".join(f"{it['name']}:{it['count'] if it.get('count') is not None else '?'}:"
+                    f"{1 if it.get('on') else 0}:{1 if it.get('use') else 0}" for it in items)
+
+
+def bait_decode_list(s):
+    """bait_encode_list 의 반대. 규격 밖이면 None."""
+    out = []
+    for part in (s or "").split(";"):
+        if not part:
+            continue
+        f = part.rsplit(":", 3)
+        if len(f) != 4 or f[0] not in BAIT_ALLOWED or f[2] not in ("0", "1") or f[3] not in ("0", "1"):
+            return None
+        out.append({"name": f[0], "count": int(f[1]) if f[1].isdigit() else None,
+                    "on": f[2] == "1", "use": f[3] == "1"})
+    return out
+
+
+def bait_encode_order(order, in_use):
+    """원격 'O,' 뒤 — 이름:체크:사용중 을 ';'로(창의 위→아래)."""
+    return ";".join(f"{n}:{1 if on else 0}:{1 if n == in_use else 0}" for n, on in order)
+
+
+def bait_decode_order(s):
+    """bait_encode_order 의 반대 → (order, in_use). 규격 밖(모르는 이름·겹침·사용중 둘 이상)이면 None."""
+    order, in_use, seen = [], None, set()
+    for part in (s or "").split(";"):
+        if not part:
+            continue
+        f = part.rsplit(":", 2)
+        if (len(f) != 3 or f[0] not in BAIT_ALLOWED or f[0] in seen
+                or f[1] not in ("0", "1") or f[2] not in ("0", "1")):
+            return None
+        seen.add(f[0])
+        order.append([f[0], f[1] == "1"])
+        if f[2] == "1":
+            if in_use is not None:
+                return None
+            in_use = f[0]
+    return order, in_use
+
+
+def _bait_tpls():
+    global _bait_tpl_cache
+    if _bait_tpl_cache is None:
+        d = {}
+        for n, b64 in _BAIT_NAME_TPL.items():
+            buf = np.frombuffer(base64.b64decode(b64), np.uint8)
+            d[n] = cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+        _bait_tpl_cache = d
+    return _bait_tpl_cache
+
+
+def _bait_grab():
+    """미끼 창의 카드 줄(REGION_BAIT_SCAN)을 FHD 크기 BGR 로. 못 잡으면 None.
+    _watch_grab_region 은 캡처 원본 배율로 자르므로(260909a 함정) 여기서 FHD 크기로 되돌린 뒤 견준다."""
+    global _bait_scaled
+    rgb = _watch_grab_region(REGION_BAIT_SCAN)
+    if rgb is None:
+        return None
+    w, h = REGION_BAIT_SCAN[2], REGION_BAIT_SCAN[3]
+    _bait_scaled = rgb.shape[1] != w or rgb.shape[0] != h      # 늘린 화면 → 이름 칸 문턱을 낮춘다
+    if _bait_scaled:
+        rgb = cv2.resize(rgb, (w, h), interpolation=cv2.INTER_AREA)
+    return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+
+
+def _bait_btn_colors(hsv, row, col):
+    """카드 왼쪽 버튼('사용하기' 초록 / '사용 중' 분홍)의 색 비율 (초록, 분홍)."""
+    x0, y0 = REGION_BAIT_SCAN[0], REGION_BAIT_SCAN[1]
+    bx, by = BAIT_USE_BTNS[row][col]
+    patch = hsv[int(by) - y0 - 9:int(by) - y0 + 9, int(bx) - x0 - 26:int(bx) - x0 + 26]
+    if patch.size == 0:
+        return 0.0, 0.0
+    green = cv2.inRange(patch, (40, 120, 120), (85, 255, 255))
+    pink = cv2.inRange(patch, (150, 80, 150), (179, 255, 255))
+    n = float(patch.shape[0] * patch.shape[1])
+    return cv2.countNonZero(green) / n, cv2.countNonZero(pink) / n
+
+
+def _bait_near_digit(pat):
+    """무늬가 정확히 안 맞을 때(늘린 화면) — 같은 크기 무늬 중 다른 칸이 가장 적은 것(전체의 15% 이하, 2위보다 확실히 적을 때)."""
+    best = []
+    for k, d in _BAIT_DIGIT_PAT.items():
+        if len(k) == len(pat) and k.count("/") == pat.count("/"):
+            best.append((sum(a != b for a, b in zip(k, pat)), d))
+    if not best:
+        return None
+    best.sort()
+    n = len(pat.replace("/", ""))
+    if best[0][0] <= max(1, int(n * 0.15)) and (len(best) == 1 or best[1][0] - best[0][0] >= 2):
+        return best[0][1]
+    return None
+
+
+def _bait_read_count(gray, cx, cy):
+    """수량 줄('232 개')의 숫자. 고정 글꼴 비트 무늬(_BAIT_DIGIT_PAT)로 읽고, 안 맞으면 easyocr. 실패 None."""
+    band = gray[cy - 6:cy + 7, cx - 66:cx + 67]
+    if band.size == 0:
+        return None
+    ink = band < 110
+    cols = ink.any(axis=0)
+    runs, s = [], None
+    for c, v in enumerate(list(cols) + [False]):
+        if v and s is None:
+            s = c
+        if not v and s is not None:
+            runs.append((s, c))
+            s = None
+    if runs:
+        num = [runs[0]]
+        for a, b in zip(runs, runs[1:]):
+            if b[0] - a[1] >= 4:          # 숫자와 '개' 사이 틈(숫자끼리는 1~3)
+                break
+            num.append(b)
+        rows = ink[:, num[0][0]:num[-1][1]].any(axis=1).nonzero()[0]
+        top, bot = rows[0], rows[-1] + 1
+        digits = []
+        for s, e in num:
+            pat = "/".join("".join("#" if v else "." for v in r) for r in ink[top:bot, s:e])
+            digits.append(_BAIT_DIGIT_PAT.get(pat) or _bait_near_digit(pat))
+        if digits and all(digits):
+            return int("".join(digits))
+    n_runs = len(num) if runs else 0          # 잘라 낸 숫자 칸 수 — OCR 자릿수가 이와 다르면 믿지 않는다
+    if reader is None:
+        return None
+    try:
+        big = cv2.resize(band, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+        txt = "".join(t for _, t, _ in reader.readtext(big)).replace(" ", "")
+        m = re.match(r"(\d+)", txt)
+        if not m:
+            return None
+        d = m.group(1)
+        # 자릿수가 숫자 칸 수와 다르면 버린다('405 개' → '4057'처럼 '개'를 7로 읽거나 숫자가 붙어 보일 때).
+        # 수량은 참고값이라 틀린 숫자보다 '?'가 낫다.
+        if n_runs and len(d) != n_runs:
+            return None
+        return int(d)
+    except Exception:
+        return None
+
+
+def _bait_stem(t):
+    t = re.sub(r"\s", "", t or "")
+    return re.sub(r"[지찌기][렁렇령런랑][이미]$", "", t)
+
+
+def _bait_ocr_agrees(crop, name):
+    """늘린 화면의 애매한 칸 — easyocr 판독을 기준 그림 이름 36개(꼬리 '지렁이' 뗌) 중 가장 비슷한 것에 붙여,
+    그것이 그림 대조의 1위(name)와 같을 때만 True. OCR 은 '활금개지렇미'처럼 깨지지만 겹치는 글자로 충분히 가려진다."""
+    if reader is None or crop is None or crop.size == 0:
+        return False
+    try:
+        big = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        txt = _bait_stem("".join(t for _, t, _ in reader.readtext(big)))
+    except Exception:
+        return False
+    if not txt:
+        return False
+    import difflib
+    sc = sorted(((difflib.SequenceMatcher(None, txt, _bait_stem(n)).ratio(), n) for n in _BAIT_NAME_TPL),
+                reverse=True)
+    return sc[0][1] == name and sc[0][0] >= 0.3 and (len(sc) < 2 or sc[0][0] > sc[1][0])
+
+
+def _bait_read_page(bgr):
+    """미끼 창 한 쪽 → 8칸 [{row, col, card, name, score, use, count}] (name = BAIT_ALLOWED 중 하나|None)."""
+    x0, y0 = REGION_BAIT_SCAN[0], REGION_BAIT_SCAN[1]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    tpls = _bait_tpls()
+    cells = []
+    for r in range(2):
+        for c in range(4):
+            green, pink = _bait_btn_colors(hsv, r, c)
+            cell = {"row": r, "col": c, "card": green > 0.3 or pink > 0.3, "use": pink > 0.3,
+                    "name": None, "score": 0.0, "count": None}
+            if cell["card"]:
+                cx, ny = BAIT_COL_X[c] - x0, BAIT_NAME_ROW_Y[r] - y0
+                q = gray[ny - 11:ny + 11, cx - 66:cx + 66]
+                sc = sorted(((float(cv2.matchTemplate(q, t, cv2.TM_CCOEFF_NORMED).max()), n)
+                             for n, t in tpls.items()), reverse=True)
+                cell["score"] = round(sc[0][0], 3)
+                floor = BAIT_NAME_MIN_SCALED if _bait_scaled else BAIT_NAME_MIN_1X
+                if sc[0][1] in BAIT_ALLOWED and sc[0][0] - sc[1][0] >= BAIT_NAME_GAP:
+                    if sc[0][0] >= floor:
+                        cell["name"] = sc[0][1]
+                    elif (_bait_scaled and sc[0][0] >= BAIT_NAME_MIN_OCR
+                          and _bait_ocr_agrees(gray[ny - 10:ny + 10, cx - 68:cx + 68], sc[0][1])):
+                        cell["name"] = sc[0][1]
+                cell["count"] = _bait_read_count(gray, cx, BAIT_CNT_ROW_Y[r] - y0)
+            cells.append(cell)
+    return cells
+
+
+def _bait_window_open(bgr=None):
+    """미끼 창이 열려 있는가 — 첫 줄 카드의 초록/분홍 버튼이 하나라도 보이면 열림(바다 배경엔 그 색이 없다)."""
+    bgr = _bait_grab() if bgr is None else bgr
+    if bgr is None:
+        return False
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    return any(max(_bait_btn_colors(hsv, 0, c)) > 0.3 for c in range(4))
+
+
+def _bait_open_list():
+    """미끼 창 열기(COORD_BAIT_LIST_BTN) + 열렸는지 확인. 이미 열려 있으면 누르지 않는다(누르면 닫힐 수 있다)."""
+    if _bait_window_open():
+        return True
+    click_real(COORD_BAIT_LIST_BTN)
+    for _ in range(4):
+        if _bait_window_open():
+            return True
+        abort_sleep(0.4)
+    return False
+
+
+def _bait_close_list():
+    """미끼 창 닫기 — ESC 한 번 누르고 닫혔는지 보고, 안 닫혔으면 최대 3번까지(2026-12-17 실측: 한 번이면 닫힌다)."""
+    for _ in range(3):
+        press_esc(delay=0.5)
+        if not _bait_window_open():
+            return True
+    return False
+
+
+def _bait_same(a, b):
+    return a is not None and b is not None and float(np.mean(cv2.absdiff(a, b))) < 2.0
+
+
+def _bait_scan_pages(want=None):
+    """열린 미끼 창을 1쪽부터 읽는다. want(이름 목록, 앞이 우선)를 주면 want[0] 을 찾는 즉시 멈춘다.
+    반환: 쪽마다의 칸 목록 [[cell, …], …] — 끝나면 화면은 마지막으로 읽은 쪽에 있다."""
+    pages, prev = [], None
+    for _ in range(BAIT_SCAN_MAX_PAGES):
+        abort_sleep(0.3)
+        bgr = _bait_grab()
+        if bgr is None:
+            break
+        if _bait_same(bgr, prev):
+            abort_sleep(0.5)               # 쪽이 아직 안 바뀌었을 수도 — 한 번 더 보고
+            bgr = _bait_grab()
+            if bgr is None or _bait_same(bgr, prev):
+                break                      # ▶ 가 흐려져 그대로 = 마지막 쪽이었다
+        cells = _bait_read_page(bgr)
+        if not any(c["card"] for c in cells):
+            break
+        pages.append(cells)
+        prev = bgr
+        if want and any(c["name"] == want[0] and not c["use"] for c in cells):
+            break
+        if sum(c["card"] for c in cells) < 8:
+            break                          # 칸이 덜 찼다 = 마지막 쪽
+        click_real(COORD_BAIT_NEXT_BTN)
+    return pages
+
+
+@_game_locked
+def scan_bait_inventory():
+    """'미끼 교체' 버튼(로컬·원격 L 공용) — 낚시를 끊지 않고 미끼 창을 열어 끝 쪽까지 읽고 닫는다.
+    ESC 정리는 먼저 하지 않는다(낚시 중인 화면을 건드리지 않고 버튼만 누른다 — 사용자).
+    반환 {"ok", "reason", "entries": [{name, count, page, row, col}](쪽 순서, 17종만), "in_use": 이름|None,
+          "in_use_other": 17종 밖의 미끼를 쓰는 중, "pages": 쪽 수}"""
+    res = {"ok": False, "reason": "", "entries": [], "in_use": None, "in_use_other": False, "pages": 0}
+    if not bring_game_to_front(GAME_KEYWORD):
+        res["reason"] = "nowindow"
+        return res
+    _ensure_watch_capture()
+    abort_sleep(0.8)
+    if not _bait_open_list():
+        res["reason"] = "noopen"
+        return res
+    try:
+        pages = _bait_scan_pages()
+    finally:
+        closed = _bait_close_list()
+    if not closed:
+        print("[미끼 교체] 미끼 창이 닫히지 않은 것 같습니다 — 게임 화면을 확인하세요.")
+    for p, cells in enumerate(pages, 1):
+        for c in cells:
+            if c["use"]:
+                if c["name"]:
+                    res["in_use"] = c["name"]
+                else:
+                    res["in_use_other"] = True
+            if c["name"] and all(e["name"] != c["name"] for e in res["entries"]):
+                res["entries"].append({"name": c["name"], "count": c["count"], "page": p,
+                                       "row": c["row"], "col": c["col"]})
+    res["pages"] = len(pages)
+    res["ok"] = bool(pages)
+    if not pages:
+        res["reason"] = "noopen"
+    print(f"[미끼 교체] 미끼 창 {len(pages)}쪽을 읽었습니다 — 교체 목록 미끼 {len(res['entries'])}종"
+          + (f", 사용 중 {res['in_use']}" if res["in_use"] else
+             (", 사용 중인 미끼는 교체 목록 밖" if res["in_use_other"] else ", 사용 중인 미끼 없음")))
+    return res
+
+
+def bait_swap_possible():
+    return BAIT_ORDER is not None and bool(bait_next_candidates())
+
+
+def note_bait_no_swap():
+    """미끼가 떨어졌는데 바꿀 미끼가 없을 때 — 이번 정지 동안 한 번만 알린다(낚시는 멈춘 채 둔다)."""
+    global _bait_idle_noted
+    if _bait_idle_noted:
+        return
+    _bait_idle_noted = True
+    if BAIT_ORDER is None:
+        why = "'미끼 교체' 버튼으로 교체 순서를 저장한 적이 없습니다"
+    elif not bait_chain():
+        why = "교체 순서에 체크한 미끼가 없습니다"
+    else:
+        why = "체크한 미끼를 마지막까지 다 썼습니다"
+    print(f"\n[미끼 자동 교체] 미끼가 떨어졌지만 교체하지 않습니다 — {why}. 낚시를 멈춘 채 둡니다.")
+    set_status("idle")
+    send_report("x,b")
+
+
+# ============================================================
 # [9. 자동화 루틴 (낚시.py 이식 — GUI 상태 연동)]
 # ============================================================
+@_game_locked
 def run_bait_swap_routine():
-    """미끼 자동 교체: ESC 3회(혹시 떠있을 팝업 정리) -> 보유 미끼 리스트 직접
-    진입 -> 페이지 탐색(최대 4번 넘김) -> 사용 -> 재개.
-    대상 미감지로 좌상단 폴백을 쓰면 실패(x,b)로 보고한다."""
+    """미끼 자동 교체(261217a — 사용자 순서): ESC 3회(미끼 부족 팝업 정리) → 미끼 창 → 체크한 순서에서
+    지금 미끼의 **다음** 것들 중 가장 앞선 것을 찾아(쪽을 넘기며, 1순위를 보면 바로) 사용 → 재개.
+    다음 미끼가 하나도 없으면 창을 닫고 체인 끝으로 표시해 다시 시도하지 않는다(x,b 보고).
+    부르기 전에 bait_swap_possible() 을 볼 것(감시 루프가 본다)."""
+    global BAIT_POS, _bait_idle_noted
+    chain = bait_chain()
+    cands = bait_next_candidates()
+    if not cands:
+        note_bait_no_swap()
+        return False
     print("\n=== [미끼 자동 교체] '미끼가 부족합니다' 감지 ===")
+    print(" -> 교체 순서(다음 후보): " + " → ".join(cands))
     set_status("bait")
     send_report("bs")          # 미끼 교체 시작 보고
 
     if not bring_game_to_front(GAME_KEYWORD):
         set_status("nowindow")
         print("[경고] 게임 창을 찾지 못했습니다. 교체를 건너뜁니다.")
-        return
+        return False
 
     press_esc(delay=0.5)
     press_esc(delay=0.5)
     press_esc(delay=0.5)
-    click_real(COORD_BAIT_LIST_BTN)
+    if not _bait_open_list():
+        print(" -> [실패] 미끼 창이 열리지 않았습니다. 다음 사이클에 다시 시도합니다.")
+        send_report("x,b")
+        set_status("fishing")
+        return False
 
-    found = None
-    for page in range(BAIT_MAX_PAGE_MOVES + 1):
-        cards = _find_cards_by_pattern(BAIT_TARGET_PATTERN, BAIT_CARDS,
-                                       exclude=BAIT_EXCLUDE_PATTERN, prefer=BAIT_PREFER_PATTERN)
-        if cards:
-            row, col, ntext = cards[0]
-            print(f" -> [미끼 감지] '{ntext}' -> {page + 1}페이지 {row + 1}행 {col + 1}열")
-            found = (row, col)
-            break
-        if page < BAIT_MAX_PAGE_MOVES:
-            print(f" -> {page + 1}페이지 미감지 — 다음 페이지로 넘깁니다.")
-            click_real(COORD_BAIT_NEXT_BTN)
+    pages = _bait_scan_pages(want=cands)
+    best = None                                   # (후보 순위, 이름, 쪽 번호 0~, 칸)
+    for p, cells in enumerate(pages):
+        for c in cells:
+            if c["name"] in cands and not c["use"]:
+                rank = cands.index(c["name"])
+                if best is None or rank < best[0]:
+                    best = (rank, c["name"], p, c)
+    if best is None:
+        _bait_close_list()
+        BAIT_POS = len(chain) - 1                 # 다 썼다 — 다음 부족부터는 시도하지 않는다
+        save_config_keys(bait_pos=BAIT_POS)
+        _bait_idle_noted = True
+        print(f" -> [교체 실패] 미끼 창 {len(pages)}쪽에 다음 후보({', '.join(cands)})가 없습니다 — "
+              "자동 교체를 멈추고 낚시를 멈춘 채 둡니다.")
+        send_report("x,b")
+        set_status("idle")
+        return False
 
-    fallback = found is None
-    if fallback:
-        print(" -> [감지 실패] 좌상단 미끼를 대신 사용합니다.")
-        found = (0, 0)
-
-    _use_card_and_restart(*found, BAIT_CARDS)
-    send_report("x,b" if fallback else "y,b")
+    rank, name, p, cell = best
+    cur = len(pages) - 1
+    if p != cur:                                  # 앞 쪽의 후보 — ◀ 로 돌아가 같은 칸인지 다시 확인
+        for _ in range(cur - p):
+            click_real(COORD_BAIT_PREV_BTN)
+        abort_sleep(0.3)
+        bgr = _bait_grab()
+        again = _bait_read_page(bgr) if bgr is not None else []
+        hit = [c for c in again if c["name"] == name and not c["use"]]
+        if not hit:
+            _bait_close_list()
+            print(f" -> [교체 실패] {p + 1}쪽으로 돌아갔지만 '{name}'을(를) 다시 찾지 못했습니다. 다음 사이클에 다시 시도합니다.")
+            send_report("x,b")
+            set_status("fishing")
+            return False
+        cell = hit[0]
+    print(f" -> [미끼 선택] {rank + 1}번째 후보 '{name}' (수량 {cell['count'] if cell['count'] is not None else '?'}) "
+          f"→ {p + 1}쪽 {cell['row'] + 1}행 {cell['col'] + 1}열")
+    _use_card_and_restart(cell["row"], cell["col"], BAIT_CARDS)
+    BAIT_POS = chain.index(name)
+    save_config_keys(bait_pos=BAIT_POS)
+    _bait_idle_noted = False
+    send_report("y,b")
     print("=== [미끼 교체 완료] 낚시를 재개합니다 ===")
     set_status("fishing")
+    return True
 
 
 def _restart_or_collect_after_rod_swap():
@@ -3083,6 +3605,7 @@ def _restart_or_collect_after_rod_swap():
     return True
 
 
+@_game_locked
 def run_rod_swap_routine(reason="사유 미기재"):
     """낚싯대 자동 교체: ESC 3회(혹시 떠있을 팝업 정리) -> 리스트 직접 진입 ->
     '매직'/'스타'/'장미'/'푸' 중 하나라도 걸리면 채택.
@@ -3128,6 +3651,7 @@ def run_rod_swap_routine(reason="사유 미기재"):
     set_status("fishing")
 
 
+@_game_locked
 def run_fishing_routine(skip_cancel=False):
     """살림망 수거 루틴 — 이 안의 클릭만 HIDMaestro 가상 마우스(6-1절)로 누른다(사용자 2026-12-16).
     자기 스레드에만 표시를 켜고(다른 스레드의 클릭은 예전 방식) 예외로 끝나도 원래대로 돌린다. 설명·반환은 본체에."""
@@ -3427,8 +3951,15 @@ class FishingWorker(threading.Thread):
                 # OCR 부담은 그대로다(순서를 바꾸지 말 것).
                 if (self.bait_swap and _detect_no_bait_popup()
                         and is_fishing_active() is False):
-                    run_bait_swap_routine()
-                    self.stop_event.wait(0.5)
+                    # 261217a: 사용자가 '미끼 교체'로 저장한 순서의 다음 미끼로. 다음이 없으면(저장 안 함·
+                    # 체크 없음·끝까지 씀) 교체하지 않고 — 아래 '낚시 정지 감지'의 재개 클릭도 하지 않는다
+                    # (미끼가 없어 다시 '미끼가 부족합니다'가 뜰 뿐이다). 한 번만 알리고 멈춘 채 둔다.
+                    if bait_swap_possible():
+                        run_bait_swap_routine()
+                        self.stop_event.wait(0.5)
+                        continue
+                    note_bait_no_swap()
+                    self.stop_event.wait(interval)
                     continue
 
                 # 살림망 수량이 3회 이상 그대로 — 낚시가 멈춰있을 수 있으니 확인
@@ -3940,6 +4471,156 @@ class ScreenshotWindow:
         print("[스크린샷] 클립보드에 복사했습니다.")
 
 
+class BaitOrderDialog:
+    """'미끼 교체' 순서 창(261217a). 줄 = 순위 · 체크 · 이름 · 수량. 이름을 끌어서 순서를 바꾸고 체크한 것만 교체 대상.
+    [저장]이면 on_save([[이름, 체크], …], 사용 중 이름|None), [취소]·✕·Esc 면 아무것도 바꾸지 않는다.
+    1번 줄이 '사용 중' 미끼면 그 줄은 맨 위에 고정한다(사용자: 첫 번째는 무조건 사용 중인 미끼).
+    수량은 버튼을 누른 순간의 참고값이다(갱신하지 않는다)."""
+
+    def __init__(self, app, items, who, on_save, remote=False):
+        self.app, self.on_save, self.remote = app, on_save, remote
+        self.items = [dict(it) for it in items]
+        self.pinned = bool(self.items) and self.items[0].get("use", False)
+        self.vars, self.w = {}, {}
+        self._drag = None
+        dark = app.dark
+        t = THEME["dark" if dark else "light"]
+        self.bg, self.fg = t["bg"], t["fg"]
+        self.row_bg = "#1c1c1c" if dark else "#f2f2f2"
+        self.drag_bg = "#20384f" if dark else "#cfe8ff"
+        top = self.top = tk.Toplevel(app.root)
+        top.title(f"미끼 교체 — {who}")
+        top.resizable(False, False)
+        top.configure(bg=self.bg)
+        try:
+            top.iconbitmap(ICON_PATH)
+        except Exception:
+            pass
+        top.transient(app.root)
+        top.protocol("WM_DELETE_WINDOW", self.cancel)
+        top.bind("<Escape>", lambda e: self.cancel())
+
+        tk.Label(top, text="체크한 미끼만 위에서부터 차례로 교체합니다.\n이름을 끌어서 순서를 바꿀 수 있습니다.",
+                 font=FONT_SMALL, bg=self.bg, fg=self.fg, justify="left").pack(anchor="w", padx=12, pady=(10, 2))
+        if self.items and not self.pinned:
+            tk.Label(top, text="사용 중인 미끼가 없거나 교체 목록 밖의 미끼입니다.", font=FONT_SMALL,
+                     bg=self.bg, fg="#888888").pack(anchor="w", padx=12)
+        self.box = tk.Frame(top, bg=self.bg)
+        self.box.pack(padx=12, pady=6, fill="x")
+        if not self.items:
+            tk.Label(self.box, text="교체할 수 있는 미끼가 없습니다.", font=FONT, bg=self.bg,
+                     fg=self.fg).grid(row=0, column=0, padx=8, pady=8)
+        for it in self.items:
+            self._build_row(it)
+        btns = tk.Frame(top, bg=self.bg)
+        btns.pack(pady=(4, 12))
+        tk.Button(btns, text="취소", font=FONT, bg=BTN_GRAY, width=8,
+                  command=self.cancel).pack(side="left", padx=6)
+        tk.Button(btns, text="저장", font=FONT, bg=BTN_GRAY, width=8,
+                  command=self.save).pack(side="left", padx=6)
+        self._layout()
+        top.update_idletasks()
+        r = app.root
+        x = r.winfo_rootx() + max(0, (r.winfo_width() - top.winfo_reqwidth()) // 2)
+        y = r.winfo_rooty() + max(0, (r.winfo_height() - top.winfo_reqheight()) // 3)
+        top.geometry(f"+{x}+{y}")
+        # 미끼 창을 읽고 나면 게임 창이 앞(게임은 앞에 오면 스스로 TOPMOST)이라 이 창이 그 뒤에 숨는다 —
+        # 맨 위 창으로 띄운다(TOPMOST 무리의 맨 위에 새로 들어가 게임 위에 보인다).
+        # **_force_foreground 를 쓰지 말 것(261217a 실측):** 그 ALT 키 트릭이 tkinter 창에서는 메뉴 모드를 켜
+        # 다음 입력이 올 때까지 창 전체가 멈췄다(게임 창에는 무해하던 방법).
+        top.attributes("-topmost", True)
+        top.lift()
+        try:
+            win32gui.BringWindowToTop(ctypes.windll.user32.GetAncestor(top.winfo_id(), 2))
+        except Exception:
+            pass
+        try:
+            top.grab_set()
+        except Exception:
+            pass
+        top.focus_force()
+
+    def _build_row(self, it):
+        n = it["name"]
+        fr = tk.Frame(self.box, bg=self.row_bg)
+        var = tk.BooleanVar(value=bool(it.get("on")))
+        self.vars[n] = var
+        rank = tk.Label(fr, text="", font=FONT, width=3, anchor="e", bg=self.row_bg, fg=self.fg)
+        cb = tk.Checkbutton(fr, variable=var, bg=self.row_bg, activebackground=self.row_bg,
+                            fg=self.fg, activeforeground=self.fg,       # 체크 표시 색(다크 모드에서 보이게)
+                            selectcolor=THEME["dark" if self.app.dark else "light"]["select"])
+        name = tk.Label(fr, text=n, font=FONT, width=18, anchor="w", bg=self.row_bg, fg=self.fg)
+        tag = tk.Label(fr, text="사용 중" if it.get("use") else "", font=FONT_SMALL, width=6,
+                       bg=self.row_bg, fg="#e0367a")
+        c = it.get("count")
+        cnt = tk.Label(fr, text=(f"{c}개" if c is not None else "?개"), font=FONT, width=9,
+                       anchor="e", bg=self.row_bg, fg=self.fg)
+        rank.pack(side="left", padx=(4, 0))
+        cb.pack(side="left")
+        name.pack(side="left")
+        tag.pack(side="left")
+        cnt.pack(side="left", padx=(0, 8))
+        self.w[n] = (fr, rank, name, tag, cnt)
+        movable = not (self.pinned and it is self.items[0])
+        for wd in (fr, rank, name, tag, cnt):
+            if movable:
+                wd.configure(cursor="sb_v_double_arrow")
+                wd.bind("<ButtonPress-1>", lambda e, nm=n: self._drag_start(nm))
+                wd.bind("<B1-Motion>", self._drag_move)
+                wd.bind("<ButtonRelease-1>", lambda e: self._drag_end())
+
+    def _layout(self):
+        for i, it in enumerate(self.items):
+            fr, rank = self.w[it["name"]][0], self.w[it["name"]][1]
+            fr.grid(row=i, column=0, sticky="ew", pady=1)
+            rank.configure(text=str(i + 1))
+
+    def _paint(self, n, bg):
+        for wd in self.w[n]:
+            wd.configure(bg=bg)
+
+    def _drag_start(self, n):
+        self._drag = n
+        self._paint(n, self.drag_bg)
+
+    def _drag_move(self, e):
+        if not self._drag:
+            return
+        fr0 = self.w[self.items[0]["name"]][0]
+        row_h = max(1, fr0.winfo_height() + 2)
+        y = e.y_root - self.box.winfo_rooty()
+        lo = 1 if self.pinned else 0
+        idx = min(max(int(y // row_h), lo), len(self.items) - 1)
+        cur = next(i for i, it in enumerate(self.items) if it["name"] == self._drag)
+        if idx != cur:
+            self.items.insert(idx, self.items.pop(cur))
+            self._layout()
+
+    def _drag_end(self):
+        if self._drag:
+            self._paint(self._drag, self.row_bg)
+        self._drag = None
+
+    def close(self):
+        if self.app._bait_dlg is self:
+            self.app._bait_dlg = None
+        try:
+            self.top.grab_release()
+            self.top.destroy()
+        except Exception:
+            pass
+
+    def cancel(self):
+        self.close()
+        print("[미끼 교체] 취소 — 교체 순서를 바꾸지 않았습니다.")
+
+    def save(self):
+        order = [[it["name"], bool(self.vars[it["name"]].get())] for it in self.items]
+        in_use = next((it["name"] for it in self.items if it.get("use")), None)
+        self.close()
+        self.on_save(order, in_use)
+
+
 class DomimanApp:
     def __init__(self, root):
         self.root = root
@@ -3960,13 +4641,17 @@ class DomimanApp:
         self.cert_fp = str(_cfg.get("cert_fp") or "") or None
         self.pc_list = [str(n) for n in _cfg.get("pc_list", [])
                         if re.fullmatch(r"[A-Za-z0-9_-]+", str(n))]
+        _bait_state_load()               # 저장해 둔 미끼 교체 순서(261217a)
+        self.bait_scanning = False       # 이 PC에서 미끼 창을 읽는 중(로컬 버튼·원격 L)
+        self.bait_wait = None            # 원격: L ack 를 받고 결과를 기다리는 중(시각)|None
+        self._bait_dlg = None            # 열려 있는 미끼 순서 창
+        self._ui_q = queue.Queue()       # 배경 스레드 → 메인 스레드로 넘길 일(_poll_chat_queue 가 비운다)
         self.remote_target = None        # None=로컬(이 PC), str=제어 중인 PC(ID)
         self.pending = None              # {"kind": str, "sent": epoch} 응답 대기
         self.remote_running_shown = None # 원격 시작/중지 버튼 표시 상태
         self._local_snapshot = None      # 원격 진입 전 로컬 설정 백업
         self._applying_remote = False    # 원격 상태 반영 중(트레이스 발신 억제)
         self._timer_debounce_id = None   # 원격 타이머 3초 디바운스
-        self.wol_sent = None             # BGOD 켜기 요청 시각(서버 응답 대기 중)|None
         self._res_top = None             # 해상도 팝업 위젯들
         self._login_top = None           # 로그인 창
         self.my_room_ready = False       # 내 방(피제어용) 준비 완료 여부
@@ -4093,6 +4778,7 @@ class DomimanApp:
                                       variable=self.var_bait,
                                       command=self._on_flag_toggle)
         self.cb_bait.grid(row=5, column=1, sticky="w", **pad)
+        self.var_bait.trace_add("write", lambda *a: self._apply_ui_locks())
 
         self.bt_start = tk.Button(f, text="시작", font=FONT_BIG, bg="#2eab4f",
                                   fg="white", width=10, height=2,
@@ -4105,7 +4791,7 @@ class DomimanApp:
             font=FONT_SMALL)
         self.lb_swap_hint.grid(row=6, column=0, columnspan=2, sticky="w", **pad)
 
-        # -- 로그인/로그아웃 + 접속 정보 표시 + BGOD 켜기/즉시 회수 --
+        # -- 로그인/로그아웃 + 접속 정보 표시 + 미끼 교체/즉시 회수 --
         # 예전의 '이름'·'채널' 입력란 자리를 그대로 쓴다: 라벨 자리에는 버튼,
         # 입력란 자리에는 **읽기 전용 표시**(위=IP, 아래=ID).
         self.bt_login = tk.Button(f, text="로그인", font=FONT, bg=BTN_GRAY,
@@ -4116,11 +4802,11 @@ class DomimanApp:
                                 width=18, anchor="w")
         self.en_name.grid(row=7, column=1, sticky="w", **pad)
 
-        # 예전 '예약 종료' 자리 — 261101b에 'BGOD 켜기'(WoL 요청)로 대체됐다.
-        # 직접 제어·원격 제어 어느 모드에서도 같은 일을 한다(제어 대상과 무관).
-        self.bt_wake = tk.Button(f, text="BGOD 켜기", font=FONT, bg=BTN_GRAY,
-                                 command=self.on_wake_bgod)
-        self.bt_wake.grid(row=7, column=2, sticky="ew", **pad_r)
+        # 예전 '예약 종료' → 261101b 'BGOD 켜기' → **261217a '미끼 교체'**(사용자): 미끼 창을 읽어 교체 순서를 정한다.
+        # '미끼 자동교체'가 체크돼 있어야 눌린다(_apply_ui_locks). 원격 모드면 피제어 PC에 L 명령.
+        self.bt_bait = tk.Button(f, text="미끼 교체", font=FONT, bg=BTN_GRAY,
+                                 command=self.on_bait_button)
+        self.bt_bait.grid(row=7, column=2, sticky="ew", **pad_r)
         self.bt_collect_now = tk.Button(f, text="즉시 회수", font=FONT, bg=BTN_GRAY,
                                         command=self.on_collect_now)
         self.bt_collect_now.grid(row=7, column=3, sticky="ew", **pad)
@@ -4215,7 +4901,7 @@ class DomimanApp:
         self.txt_log.configure(bg=t["log_bg"], fg=t["fg"], insertbackground=t["fg"])
         # 버튼은 회색 유지, 시작/중지 색 불변
         for bt in (self.bt_pc, self.bt_update, self.bt_res_manual, self.bt_res_auto,
-                   self.bt_tank_check, self.bt_shot, self.bt_wake,
+                   self.bt_tank_check, self.bt_shot, self.bt_bait,
                    self.bt_collect_now,
                    self.bt_dark, self.bt_exit, self.bt_log_fold, self.bt_log_clear,
                    self.bt_sleep, self.bt_login, self.bt_logout):
@@ -4508,7 +5194,6 @@ class DomimanApp:
         CHAT.logout()
         MY_ID, MY_ROOM = "", ""
         self.my_room_ready = False
-        self.wol_sent = None             # 끊긴 연결의 BGOD 켜기 응답은 오지 않는다
         self.saved_id = ""
         clear_secret_pw()
         save_config(self.server_ip, "", self.pc_list)
@@ -4827,9 +5512,18 @@ class DomimanApp:
                     traceback.print_exc()
         except queue.Empty:
             pass
+        while True:                      # 배경 스레드가 넘긴 일(미끼 창 읽기 결과 등)
+            try:
+                fn = self._ui_q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception:
+                traceback.print_exc()
         self._check_pending_timeout()
         self._check_shot_timeout()
-        self._check_wol_timeout()
+        self._check_bait_wait()
         self.root.after(250, self._poll_chat_queue)
 
     def _on_chat_event(self, d):
@@ -4867,8 +5561,6 @@ class DomimanApp:
             of = d.get("of")
             if of == "room_create":
                 return self._after_my_room(d.get("room"))
-            if of == "wol":
-                return self._on_wol_result(True)
             return
         if t == "joined":
             room = d.get("room")
@@ -4905,10 +5597,6 @@ class DomimanApp:
             return
         if t == "error":
             code, msg = d.get("code"), d.get("msg", "")
-            # BGOD 켜기 거절. 옛 서버는 ref 없이 '알 수 없는 요청: wol'로 답한다.
-            if d.get("ref") == "wol" or (self.wol_sent is not None and code == "bad_frame"
-                                         and msg.endswith(": wol")):
-                return self._on_wol_result(False, code, msg)
             if code == "room_name_taken":
                 # 내 방이 이미 있다 — 만들 필요 없이 들어가면 된다
                 return CHAT.send({"t": "join", "room": MY_ROOM, "pw": ROOM_PW})
@@ -5015,14 +5703,14 @@ class DomimanApp:
     def _handle_command(self, sender, args, raw):
         """원격 명령 실행(메인 스레드). sender=""이면 무명(휴대폰 등) 요청."""
         cmd = args[0]
-        if cmd not in ("S", "G", "P", "Y", "W", "Q", "V", "T", "C", "N", "I", "B"):
+        if cmd not in ("S", "G", "P", "Y", "W", "Q", "V", "T", "C", "N", "I", "B", "L", "O"):
             return                     # 규격 외 — 무시
         print(f"[원격 명령] {raw} (from '{sender or '무명'}')")
 
         # 취침 모드는 **원격으로 제어되면 풀린다**(사용자 확정). 상태를 바꾸는
         # 명령만 해당 — S(상태질의)·N(수량질의)·I(스크린샷)·B(취침)는 읽기/설정
         # 성격이라 암막을 유지한다(무인 상태에서 계속 어두워야 하므로).
-        if cmd in ("G", "P", "Y", "W", "Q", "V", "T", "C"):
+        if cmd in ("G", "P", "Y", "W", "Q", "V", "T", "C", "O"):
             self.stop_blackout(f"원격 명령 {cmd}")
 
         def reply(tail):
@@ -5041,7 +5729,7 @@ class DomimanApp:
             reply("P")
 
         elif cmd == "Y":
-            # 원격 예약 종료. 이 PC의 버튼은 261101b에 'BGOD 켜기'로 바뀌었지만
+            # 원격 예약 종료. 이 PC의 버튼은 261101b에 'BGOD 켜기'(→ 261217a '미끼 교체')로 바뀌었지만
             # 웹앱·옛 앱은 여전히 Y를 보내므로 **피제어 처리는 남긴다**(호환).
             if len(args) == 1:
                 reply("Y")             # 생존 확인용 1단계 ack
@@ -5125,6 +5813,14 @@ class DomimanApp:
             reply("B")
             self.start_blackout("원격 요청")
 
+        elif cmd == "L":
+            # 미끼 목록(261217a): ack 뒤 배경 스레드가 미끼 창을 읽고 결과를 보낸다(BAIT_LIST_TIMEOUT 머리말)
+            self._cmd_bait_list(reply)
+
+        elif cmd == "O":
+            # 미끼 교체 순서 저장(261217a)
+            self._cmd_bait_order(args, reply)
+
     # ---------- 제어(요청) 측 ----------
     def _send_command(self, cmdbody, kind):
         """제어 명령 발송 + 응답 대기(pending) 진입. 대기 중엔 대부분 봉인."""
@@ -5165,8 +5861,10 @@ class DomimanApp:
     def _handle_remote_reply(self, rest, raw):
         """제어 대상에게서 온 응답({내이름},Z,...) 처리."""
         print(f"[원격 응답] {raw}")
-        p = self._resolve_pending() if self.pending else None
         first = rest[0] if rest else ""
+        # 미끼 목록 결과(Z,L,ok|fail)는 ack 보다 한참 뒤에 온다 — 그 사이 보낸 다른 명령의 대기를 풀지 않는다
+        late_bait = first == "L" and len(rest) > 1 and not (self.pending and self.pending["kind"] == "L")
+        p = self._resolve_pending() if self.pending and not late_bait else None
 
         if first == "G":
             self.remote_running_shown = True
@@ -5203,6 +5901,14 @@ class DomimanApp:
             # 한 번 더 찍지 않도록 여기서 맞춰 둔다.
             qty = self._parse_tank_fields(rest[1:])
             self.remote_tank = qty if qty is not None else "fail"
+        elif first == "L":
+            self._on_remote_bait_list(rest)
+        elif first == "O":
+            if len(rest) >= 2 and rest[1] == "ok":
+                print(f"[미끼 교체] {self.remote_target}에 교체 순서를 저장했습니다"
+                      f"(체크 {rest[2] if len(rest) > 2 else '?'}개).")
+            else:
+                print(f"[미끼 교체] {self.remote_target}가 교체 순서를 받지 못했습니다(규격 밖).")
         elif first == "Q":
             print(f"[원격] {self.remote_target}가 종료되었습니다. 이 PC 제어로 복귀합니다.")
             self._exit_remote()
@@ -5413,6 +6119,9 @@ class DomimanApp:
         self.remote_running_shown = None
         self.shot_wait = None          # 기다리던 사진은 포기한다(대상이 사라졌으므로)
         self.remote_tank = None
+        self.bait_wait = None          # 기다리던 미끼 목록도 포기한다
+        if self._bait_dlg is not None and self._bait_dlg.remote:
+            self._bait_dlg.close()
         self._update_remote_widgets()
         if self._timer_debounce_id is not None:
             self.root.after_cancel(self._timer_debounce_id)
@@ -5497,9 +6206,10 @@ class DomimanApp:
         always_ok = (not pending) if remote else True
         for w in (self.bt_collect_now, self.bt_tank_check, self.bt_sleep, self.bt_exit):
             st(w, always_ok)
-        # BGOD 켜기 — 제어 대상이 아니라 서버에 보내는 요청이라 모드·원격 응답 대기와
-        # 무관하게 상시. 자기 요청의 응답을 기다리는 동안만 잠근다(연타 방지).
-        st(self.bt_wake, self.wol_sent is None)
+        # 미끼 교체 — '미끼 자동교체'가 체크돼 있어야 눌린다(사용자). 로컬은 미끼 창을 읽는 중에만, 원격은
+        # 응답·목록 대기 중에만 잠근다. 낚시 실행 중에도 누를 수 있다(낚시를 끊지 않고 읽는다).
+        st(self.bt_bait, bool(self.var_bait.get()) and not self.bait_scanning
+           and ((not pending and self.bait_wait is None) if remote else True))
         # 시작/중지 — 원격 대기 중 봉인('대기' 표시는 G/P 전용 별도 처리)
         if remote:
             if pending and self.pending.get("kind") not in ("G", "P"):
@@ -5507,47 +6217,136 @@ class DomimanApp:
             elif not pending:
                 st(self.bt_start, True)
 
-    # ---------- BGOD 켜기 (Wake-on-LAN) ----------
-    def on_wake_bgod(self):
-        """BGOD에 깨우기 신호(Wake-on-LAN)를 보내 달라고 **domiserver에** 요청한다.
-
-        예전 '예약 종료' 버튼 자리다(261101b). 제어 대상 PC에 보내는 명령이 아니라
-        서버에 보내는 요청이라 **직접 제어·원격 제어 어느 모드에서도 같은 일**을
-        한다 — 원격 응답 대기(pending)를 쓰지 않는 것도 그래서다. 낚시 실행 여부·
-        'domichat 메시지' 체크와도 무관하다(사람이 직접 누른 단발 요청이다).
-
-        서버가 BGOD와 같은 LAN에 있어야 매직 패킷이 닿는다. 'ok'는 신호를 보냈다는
-        뜻일 뿐 BGOD가 켜졌다는 확인이 아니다(켜지기까지 1~2분 걸린다)."""
-        if self.wol_sent is not None:
-            return                          # 응답 대기 중(버튼도 잠겨 있다)
-        if not MY_ID or not CHAT.logged_in.is_set():
-            print("[BGOD 켜기] domichat 서버에 로그인되어 있어야 보낼 수 있습니다.")
+    # ---------- 미끼 교체 순서 (261217a — 옛 'BGOD 켜기' 자리) ----------
+    def on_bait_button(self):
+        """'미끼 교체' — 로컬이면 이 PC에서 미끼 창을 읽어 순서 창을 띄우고, 원격이면 피제어 PC에 L 명령.
+        '미끼 자동교체'가 체크돼 있어야 눌린다(사용자). 낚시 실행 중에도 누를 수 있다 — 낚시를 끊지 않고 읽는다."""
+        if not self.var_bait.get():
             return
-        CHAT.send({"t": "wol"})
-        self.wol_sent = time.time()
-        self._apply_ui_locks()
-        print("[BGOD 켜기] 서버에 BGOD 깨우기를 요청했습니다...")
+        if self.remote_target:
+            if self.pending is None and self.bait_wait is None:
+                self._send_command("L", "L")
+                print(f"\n[미끼 교체] {self.remote_target}에 미끼 목록을 요청했습니다...")
+            return
+        if self.bait_scanning or not self._can_operate():
+            return
+        print("\n[미끼 교체] 미끼 창을 읽습니다 — 낚시는 그대로 둡니다.")
+        self._start_bait_scan(self._on_local_bait_scan)
 
-    def _on_wol_result(self, ok, code=None, msg=""):
-        """서버 응답(ok{of:"wol"} / error{ref:"wol"}). 시간 초과로 대기를 접은 뒤
-        늦게 온 응답이어도 결과는 찍는다(끊겼다 붙으며 큐에서 늦게 나간 요청일 수 있다)."""
-        self.wol_sent = None
+    def _start_bait_scan(self, done):
+        """미끼 창 읽기(배경 스레드 — 게임 조작 잠금을 잡으므로 회수·교체가 도는 중이면 끝나기를 기다린다).
+        done(res) 는 메인 스레드에서 불린다. 로컬 버튼·원격 L 공용."""
+        self.bait_scanning = True
+        self._bait_prev_status = self.current_status_key
+        self.set_status("baitscan")
         self._apply_ui_locks()
-        if ok:
-            print("[BGOD 켜기] 서버가 BGOD에 깨우기 신호를 보냈습니다. "
-                  "켜지기까지 1~2분 걸립니다.")
-        elif code == "bad_frame":
-            print("[BGOD 켜기] 이 서버는 아직 BGOD 켜기를 지원하지 않습니다"
-                  "(domiserver 업데이트 필요).")
+        if _game_lock.acquire(blocking=False):
+            _game_lock.release()
         else:
-            print(f"[BGOD 켜기] 서버가 요청을 거절했습니다: {msg} ({code})")
+            print("[미끼 교체] 진행 중인 회수·교체 동작이 끝나면 미끼 창을 읽습니다.")
 
-    def _check_wol_timeout(self):
-        if self.wol_sent is None or time.time() - self.wol_sent <= WOL_REPLY_TIMEOUT:
+        def _bg():
+            try:
+                res = scan_bait_inventory()
+            except RoutineAborted:
+                print("[중지] 미끼 창 읽기를 중단했습니다.")
+                res = {"ok": False, "reason": "aborted"}
+            except Exception:
+                traceback.print_exc()
+                res = {"ok": False, "reason": "error"}
+            finally:
+                # 내가 켠 캡처는 정리(워커가 돌면 워커 소유)
+                if not self._running() and game_capture is not None and game_capture.is_running:
+                    game_capture.stop()
+
+            def fin():
+                self.bait_scanning = False
+                if self.current_status_key == "baitscan":
+                    self.set_status(self._bait_prev_status)
+                self._apply_ui_locks()
+                done(res)
+            self._ui_q.put(fin)          # tkinter 는 메인 스레드에서만 — root.after 를 다른 스레드에서 부르지 않는다
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_local_bait_scan(self, res):
+        if not res.get("ok"):
+            print("[미끼 교체] 미끼 목록을 읽지 못했습니다 — "
+                  + BAIT_FAIL_TEXT.get(res.get("reason"), str(res.get("reason"))))
             return
-        self.wol_sent = None
+        items = bait_merge(res["entries"], res["in_use"])
+        self._open_bait_dialog(items, MY_ID or "이 PC", bait_apply_order, remote=False)
+
+    def _open_bait_dialog(self, items, who, on_save, remote):
+        if self._bait_dlg is not None:
+            self._bait_dlg.close()
+        self._bait_dlg = BaitOrderDialog(self, items, who, on_save, remote=remote)
+
+    # 피제어 쪽 — 원격 L·O
+    def _cmd_bait_list(self, reply):
+        if not self.var_bait.get():
+            return reply("L,fail,off")
+        if self.bait_scanning:
+            return reply("L,fail,busy")
+        if not self.ocr_ready or CURRENT_RESOLUTION is None:
+            return reply("L,fail,notready")
+        reply("L")                       # 명령 수신 ack — 목록은 읽은 뒤에
+
+        def done(res):
+            if res.get("ok"):
+                reply("L,ok," + bait_encode_list(bait_merge(res["entries"], res["in_use"])))
+            else:
+                reply(f"L,fail,{res.get('reason') or 'error'}")
+        self._start_bait_scan(done)
+
+    def _cmd_bait_order(self, args, reply):
+        dec = bait_decode_order(",".join(args[1:]))
+        if dec is None:
+            return reply("O,fail")
+        bait_apply_order(*dec)
+        reply(f"O,ok,{len(bait_chain())}")
+
+    # 제어 쪽 — L 응답
+    def _on_remote_bait_list(self, rest):
+        target = self.remote_target
+        if len(rest) == 1:               # ack — 읽는 중
+            self.bait_wait = time.time()
+            self._bait_prev_status = self.current_status_key
+            self.set_status("baitscan")
+            self._apply_ui_locks()
+            print(f"[미끼 교체] {target}가 미끼 창을 읽고 있습니다...")
+            return
+        self._end_bait_wait()
+        if rest[1] != "ok":
+            why = rest[2] if len(rest) > 2 else ""
+            print(f"[미끼 교체] {target}가 미끼 목록을 읽지 못했습니다 — {BAIT_FAIL_TEXT.get(why, why)}")
+            return
+        items = bait_decode_list(rest[2] if len(rest) > 2 else "")
+        if items is None:
+            print(f"[미끼 교체] {target}의 미끼 목록을 해석하지 못했습니다(규격 밖).")
+            return
+
+        def save(order, in_use):
+            if self.remote_target != target:
+                print(f"[미끼 교체] {target} 제어가 끝나 교체 순서를 보내지 않았습니다.")
+                return
+            if self.pending is not None:
+                print("[미끼 교체] 다른 명령의 응답을 기다리는 중이라 보내지 못했습니다. 잠시 뒤 다시 하세요.")
+                return
+            self._send_command("O," + bait_encode_order(order, in_use), "O")
+        self._open_bait_dialog(items, target, save, remote=True)
+
+    def _end_bait_wait(self):
+        self.bait_wait = None
+        if self.current_status_key == "baitscan":
+            self.set_status(getattr(self, "_bait_prev_status", "idle"))
         self._apply_ui_locks()
-        print("[BGOD 켜기] 서버가 응답하지 않습니다. 잠시 뒤 다시 눌러 보세요.")
+
+    def _check_bait_wait(self):
+        if self.bait_wait is None or time.time() - self.bait_wait <= BAIT_LIST_TIMEOUT:
+            return
+        self._end_bait_wait()
+        print(f"[미끼 교체] {self.remote_target}에게서 미끼 목록이 오지 않습니다. 잠시 뒤 다시 눌러 보세요.")
 
     # ---------- 예약 종료 (원격 Y 전용) ----------
     # 버튼은 261101b에 'BGOD 켜기'로 바뀌어 이 PC에서 예약을 거는 길은 원격 Y
