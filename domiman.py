@@ -691,7 +691,11 @@ def send_report(code):
 # 이렇게 피한다). frozen 상태에서 재시작은 exe(launcher) 자신을 다시 띄우는
 # 것으로 충분 — 재시작된 launcher가 방금 교체된 새 domiman.py를 다시 읽는다.
 # ============================================================
-APP_VERSION = "261218a"
+APP_VERSION = "261229b"
+# 261229b = ① 살림망 수량을 OCR 대신 글자 그림 대조로 읽는다(_tank_read_glyphs — easyocr 은 못 읽을 때의 폴백) ② 낚시 패널이 없는
+#   화면(다른 콘텐츠)에서는 '판독 실패 대비 자동 회수'의 카운트를 멈춘다(fishing_panel_visible). 최소화 중에는 그대로 센다.
+# 261229a = 수량 오인식(110/470 → 710/470)에 회수 루틴이 헛도는 것 고침: 최대치를 넘게 읽혔는데 버튼이 '낚시 취소'(진행 중)면
+#   교체만 막고 회수는 그대로 돌던 것을, 그 판독 자체를 버리게(판독 실패와 같게) 했다 — _drop_overflow_misread.
 # 261218a = 미끼 교체 고침(2026-12-18 잔디 섬 낚시터에서 재현): ① 미끼 창 열림 판정을 머리줄 '보유 미끼' 글자 그림으로
 #   (예전 '버튼 자리 초록'은 잔디를 열린 창으로 봐 미끼 버튼을 안 누르고 빈 화면을 읽었다) ② 미끼를 하나도 못 알아보면 '후보 없음'이
 #   아니라 판독 실패 — 자리를 그대로 두고 다음 사이클에 다시 ③ '낚시 정지 감지'의 재개 전에 게임 창을 앞으로 ④ 감시 캡처 그림이
@@ -2707,8 +2711,173 @@ def _tank_parse(txt):
     return (cur, mx) if mx > 0 else None
 
 
+# --- 살림망 수량 전용 판독기 (261229b) — OCR 이 아니라 글자 그림 대조 ---
+# 수량 'cur/max' 는 게임이 **항상 같은 비트맵 글꼴**로 그린다(FHD 에서 숫자 11행 x 5~9픽셀, 같은 숫자는 픽셀까지 같음).
+# easyocr 의 실패는 화질이 아니라 이 글꼴의 '/' 를 1 로, 앞의 1 을 7 로 읽는 버릇이었다 — 배율을 바꿔도 못 고친다.
+# 기준 그림 = 2026-12 FHD 스크린샷·덤프에서 떼어 낸 0~9, '/' (회색, 배경 0 · 글자 255, 14행, 왼쪽부터 폭이 _TQ_WIDTHS).
+_TQ_CHARS = "0123456789/"
+_TQ_WIDTHS = (8, 5, 7, 7, 9, 7, 8, 8, 7, 8, 6)
+_TQ_PNG = "iVBORw0KGgoAAAANSUhEUgAAAFAAAAAOCAAAAACd/sT2AAACJElEQVQ4Ea3BraugRRTA4d9rsghjE4NOsJgcMGlYJhpHq8EjCFtPEevrV5+qIJ5thhUOBqMMbDGebjnIRRHLWIQVRd97wf/gPs/Bvar9AFrN4NJy00sklEZsygbaTkrlEsArL/790+807gStRnLpJZJbpx7UAKIzDE0HXPQExuIypQcyufTg0YNn/n36cC/utABc6A64cNlxEFVDRLWCTsbWMVq14hSg+zlBpiQE73/6zaPnH3xGA4r7FkkR8c3YQ8WhuxxtzRN2bkvXzKQtNcBGAXY2QGYPLje/vc7/ZA6n0JbGUoPtAqfWoy01sFFoSw04tUepxV3ARu9NkKllR/Dr43z12S+ecGtnO1X81LGXGmwX2NEPmWpgo9CWGnR3QSa0ZNg5bRSm4IPxhz/31+N3nn7yNdBdnKgwz5Ip9DMb3cWP7mpgo9CWGt2jQ2tIq2Q2bBR6cWrke9///Abc/PMyELVwqoW0sfTk4sKphaMtNbBRaEute3TudNcmGQzcFhcbrz35QeCrt95ddD8nOzpsF2rPtV3Yphwls1EyOm1penSgBXTX0oCBWyawKfnLm/DjC7KwUTc7OmwXLt3Vuo/FwZSMwVi0pZNIiDOtKHVzsVGqVw+pah8+vPnu7Zc+/5Ia84TVfGlVE/Ui1D2lwAF6ktOgnibcii0Nn8EtbVLr2chp8NEHx58ffwtjzABOJacxzkpIsk3h4N50HwsO7k0tAfwHU3oyjsYv1gIAAAAASUVORK5CYII="
+_TQ_SCALE = 3                # 자리 맞춤 단위 = 1/3 픽셀(늘린 화면은 반 픽셀씩 어긋난다)
+_TQ_ERR_MAX = 0.30           # 글자별 오차(차이 제곱합 / 기준 그림 제곱합) 상한
+_TQ_GAP_MIN = 0.05           # 같은 자리의 2위 글자와 '이 값 + 자기 오차의 0.3배' 이상 벌어져야 한다(가장 닮은 5·6 이 0.10)
+_tq_cache = None
+
+
+def _tq_templates():
+    """[(글자, 확대한 기준 그림(float32), 제곱합)] — 첫 호출 때 한 번 만든다."""
+    global _tq_cache
+    if _tq_cache is None:
+        strip = cv2.imdecode(np.frombuffer(base64.b64decode(_TQ_PNG), np.uint8), cv2.IMREAD_GRAYSCALE)
+        out, x = [], 0
+        for ch, w in zip(_TQ_CHARS, _TQ_WIDTHS):
+            g = strip[:, x:x + w].astype(np.float32) / 255.0
+            x += w
+            g = cv2.resize(g, None, fx=_TQ_SCALE, fy=_TQ_SCALE, interpolation=cv2.INTER_LINEAR)
+            out.append((ch, g, float((g * g).sum())))
+        _tq_cache = out
+    return _tq_cache
+
+
+def _tank_read_glyphs(img):
+    """수량 크롭(RGB, REGION_TANK_QTY)을 글자 그림 대조로 읽는다. (cur, mx) 또는 None(확신 없음).
+
+    왼쪽 끝에서 오른쪽 끝까지 글자를 빈틈·남는 획 없이 이어 붙이는 조합 중 오차가 가장 작은 것을 찾는다(동적 계획법).
+    그래서 '/' 를 1 로 보거나 한 자리를 빠뜨리는 답은 획이 남거나 모자라 떨어진다. 글자마다 오차 상한과 2위와의
+    차이를 함께 봐서 하나라도 애매하면 None — 틀린 값보다 값 없음이 안전하다."""
+    if img is None or not img.size:
+        return None
+    S = _TQ_SCALE
+    W, H = REGION_TANK_QTY[2], REGION_TANK_QTY[3]
+    red = img[:, :, 0].astype(np.float32)         # 파란 판(R≈7) 위 흰 글자 — 빨강이 대비가 가장 크다
+    ih, iw = red.shape
+    mid = red[int(ih * .28):int(ih * .66), int(iw * .07):int(iw * .93)]
+    if not mid.size:
+        return None
+    bg, top = float(np.median(mid)), float(np.percentile(mid, 99.5))
+    if top - bg < 90:
+        return None                               # 글자가 없다
+    a = np.clip((red - bg) / (top - bg), 0, 1)
+    a = cv2.resize(a, (W * S, H * S), interpolation=cv2.INTER_AREA if iw > W * S else cv2.INTER_LINEAR)
+    y0, y1 = 7 * S, 27 * S                        # 글자는 y 10~23 — 창 위치에 따라 ±2~3픽셀
+    band = a[y0:y1]
+    tpl = _tq_templates()
+    maps = [np.maximum(cv2.matchTemplate(band, g, cv2.TM_SQDIFF), 0) / e for _, g, e in tpl]
+    # '/' 는 반드시 있고 위아래로 가장 길어 세로 자리를 정해 준다
+    row = int(np.unravel_index(np.argmin(maps[-1]), maps[-1].shape)[0])
+    best = None
+    for r in range(max(0, row - 1), min(maps[0].shape[0], row + 2)):
+        got = _tq_decode(band[r:r + 14 * S], [m[r] for m in maps], tpl)
+        if got and (best is None or got[0] < best[0]):
+            best = got
+    if best is None or not best[2]:                # 가장 잘 맞는 줄이 애매하면 다른 줄로 넘어가지 않는다
+        return None
+    text = best[1]
+    if not re.fullmatch(r"(0|[1-9]\d{0,3})/[1-9]\d{1,3}", text):
+        return None
+    cur, mx = text.split("/")
+    return int(cur), int(mx)
+
+
+def _tq_decode(ink, rows, tpl):
+    """한 줄(세로 자리 고정)의 최소 오차 글자열. (총 오차, 글자열, 확신 여부) 또는 None."""
+    S = _TQ_SCALE
+    # 판의 테두리(양 끝 4픽셀)를 뺀 글자 범위
+    cols = np.where(ink[2 * S:12 * S, 5 * S:-6 * S].max(axis=0) > 0.45)[0]
+    if not len(cols):
+        return None
+    left, right = int(cols[0]) + 5 * S, int(cols[-1]) + 5 * S + 1
+    if not 18 * S <= right - left <= 80 * S:
+        return None
+    lo, hi = max(0, left - 3 * S), min(ink.shape[1], right + 3 * S)
+    INF = 1e9
+    cost = np.full(hi + 1, INF)                   # cost[x] = 글자 조합이 x 에서 끝날 때의 최소 오차
+    back = [None] * (hi + 1)
+    for x in range(lo, hi + 1):
+        for gi, (ch, g, _e) in enumerate(tpl):
+            w = g.shape[1]
+            s = x - w
+            if s < lo or s >= len(rows[gi]):
+                continue
+            err = float(rows[gi][s])
+            if err > _TQ_ERR_MAX:
+                continue
+            if abs(s - left) <= 2 * S:            # 첫 글자
+                prev, pc = -1, 0.0
+            else:                                 # 앞 글자의 끝은 여기서 -3~+2픽셀 안('1' 옆은 넓다)
+                p0, p1 = max(lo, s - 3 * S), min(hi, s + 2 * S)
+                if p1 >= x:
+                    p1 = x - 1
+                if p1 < p0:
+                    continue
+                prev = p0 + int(np.argmin(cost[p0:p1 + 1]))
+                pc = float(cost[prev])
+            if pc + err < cost[x]:
+                cost[x], back[x] = pc + err, (prev, gi, s)
+    e0, e1 = max(lo, right - 2 * S), hi
+    end = e0 + int(np.argmin(cost[e0:e1 + 1]))
+    if cost[end] >= INF:
+        return None
+    total, picks, x = float(cost[end]), [], end
+    while x != -1:
+        prev, gi, s = back[x]
+        picks.append((gi, s))
+        x = prev
+    picks.reverse()
+    sure = True
+    covered = np.zeros(ink.shape[1], bool)
+    for gi, s in picks:
+        own, w = float(rows[gi][s]), tpl[gi][1].shape[1]
+        covered[s:s + w] = True
+        c = s + w / 2.0
+        for gj, (_c, g2, _e) in enumerate(tpl):   # 같은 자리(가운데 ±1.5픽셀)의 다른 글자
+            if gj == gi:
+                continue
+            a0 = max(0, int(round(c - g2.shape[1] / 2.0 - 1.5 * S)))
+            seg = rows[gj][a0:a0 + 3 * S + 1]
+            if len(seg) and float(seg.min()) - own < _TQ_GAP_MIN + 0.3 * own:
+                sure = False
+    if float((ink[2 * S:12 * S, left:right][:, ~covered[left:right]] ** 2).sum()) > 3.0 * S * S:
+        sure = False                              # 어느 글자에도 안 들어간 획이 남았다
+    return total, "".join(tpl[gi][0] for gi, _ in picks), sure
+
+
+# --- 낚시 화면인가 (261229b) ---
+# 낚시 패널의 고유한 파랑 세 가지(안쪽 판·바깥 판·테두리)가 차지하는 비율로 본다. 실측: 수량 칸 = 낚시 화면 ≥0.85 / 레이스·광장·
+# 상점·로딩 등 328장 ≤0.26, 패널 전체 = ≥0.59 / ≤0.17. 문턱은 그 사이.
+_PANEL_BLUES = ((7, 130, 221), (32, 149, 231), (57, 184, 255))      # RGB
+REGION_FISH_PANEL = Rg(805, 894, 330, 120, "hud")
+
+
+def _panel_blue_ratio(bgr):
+    if bgr is None or not bgr.size:
+        return 0.0
+    px = bgr[:, :, ::-1].reshape(-1, 1, 3).astype(np.int16)
+    near = (np.abs(px - np.array(_PANEL_BLUES, np.int16)[None]).max(axis=2) <= 22).any(axis=1)
+    return float(near.mean())
+
+
+def fishing_panel_visible():
+    """게임이 **마지막으로 보여 준 화면**에 낚시 패널이 있는가. True / False(다른 콘텐츠) / None(모름).
+
+    창이 최소화되면 WGC 가 새 그림을 안 주고 마지막 그림이 남는다 — 그래서 '낚시하다 최소화'는 True, '다른 콘텐츠를 하다
+    최소화'는 False 로 자연히 갈린다. WGC 그림만 믿는다: 화면을 직접 찍은 그림은 게임을 가린 다른 창일 수 있다.
+    화면 전체가 한 색(전환 중 암전 등)이면 판단하지 않는다."""
+    if game_capture is None or not game_capture.is_running:
+        return None
+    frame = game_capture.get_frame_raw()
+    if frame is None or not frame.size or float(frame[::16, ::16].std()) < 3.0:
+        return None
+    if _panel_blue_ratio(_crop_frame(frame, REGION_TANK_QTY)) >= 0.55:
+        return True
+    return _panel_blue_ratio(_crop_frame(frame, REGION_FISH_PANEL)) >= 0.38
+
+
 def _read_tank_once():
-    """같은 프레임을 **서로 다른 배율로 읽어 값이 겹칠 때만** 받는다.
+    """**글자 그림 대조(_tank_read_glyphs)로 먼저 읽는다(261229b).** 거기서 확신이 없을 때만 아래의 OCR 합의로 간다
+    (낚시 패널이 안 보이는 화면이면 OCR 도 하지 않는다 — 다른 콘텐츠의 글자를 수량으로 읽지 않게).
+
+    OCR 폴백: 같은 프레임을 **서로 다른 배율로 읽어 값이 겹칠 때만** 받는다.
     (cur, mx) 또는 None. 판독 원문은 `_last_tank_ocr`에 남긴다.
 
     **왜 배율 합의인가 (260911a, 실측 — 프레임 재시도로는 절대 못 잡는다):**
@@ -2736,6 +2905,13 @@ def _read_tank_once():
     다시 읽으면 그만이다."""
     global _last_tank_ocr
     img = _watch_grab_region(REGION_TANK_QTY)
+    v = _tank_read_glyphs(img)
+    if v is not None:
+        _last_tank_ocr = f"글자 대조 {v[0]}/{v[1]}"
+        return v
+    if fishing_panel_visible() is False:
+        _last_tank_ocr = "(낚시 패널 없음)"
+        return None
     t1 = _ocr_number_img(img, scale=1)
     _last_tank_ocr = t1
     v1 = _tank_parse(t1)
@@ -2785,11 +2961,14 @@ def read_tank_quantity(retries=4, delay=0.3):
             # 최대치가 직전과 같으면 그대로 신뢰(가장 흔한 정상 경로)
             if _last_tank_max is not None and v[1] == _last_tank_max:
                 return v
+        elif fishing_panel_visible() is False and i >= 1:
+            break                  # 낚시 화면이 아니다 — 두 번 봤으면 더 기다리지 않는다
         if i < retries - 1:
             abort_sleep(delay)
 
     if not votes:
-        _dump_ocr_crop("tank_fail", REGION_TANK_QTY, _last_tank_ocr)
+        if fishing_panel_visible() is not False:      # 다른 콘텐츠 화면은 남길 것이 없다
+            _dump_ocr_crop("tank_fail", REGION_TANK_QTY, _last_tank_ocr)
         return None
 
     # **최대치가 바뀌어 보이면 한 번 더 확인하고 받는다(260815c):**
@@ -2854,6 +3033,24 @@ def _tank_needs_collect(qty):
     지금 남은 건 더 좁은 `cur > mx`(초과)뿐이다."""
     cur, mx = qty
     return cur >= mx - TANK_COLLECT_MARGIN
+
+
+def _drop_overflow_misread(qty):
+    """최대치 초과(cur > mx)로 읽혔는데 낚시가 **진행 중**이면 오인식이다 → None(판독 실패로 취급). 아니면 qty 그대로.
+
+    초과 상태에선 낚시가 걸리지 않으므로 버튼은 '낚시 시작'이어야 한다(260822b 와 같은 논리). 260822b 는 이 판정으로 낚싯대
+    교체만 막아, 초과가 회수 조건의 부분집합인 탓에 `110/470`→`710/470` 오인식마다 회수 루틴이 헛돌았다(2026-12-29 실제 로그,
+    약 75분마다. 배율 셋이 모두 같은 값으로 틀려 _read_tank_once 의 합의로도 못 거른다).
+
+    **값 범위 가드가 아니다:** 버튼이 '낚시 시작'이거나 못 읽었으면(None) 초과 값을 그대로 돌려줘 교체·회수가 예전처럼 돈다.
+    버튼을 잘못 읽어 진짜 초과를 버려도 갇히지 않는다 — 판독 실패로 치므로 마지막 정상 판독 기준의 자동 회수(261216c)가 받는다.
+    방송(note_tank_qty)·자동 회수 기준점(_est_base)보다 **먼저** 불러야 틀린 값이 그쪽으로 새지 않는다."""
+    if qty is None or qty[0] <= qty[1] or is_fishing_active() is not True:
+        return qty
+    print(f"[{time.strftime('%H:%M:%S')}] 살림망이 최대치를 넘은 것처럼 읽혔지만({qty[0]}/{qty[1]}) 낚시가 진행 중입니다 — "
+          f"오인식으로 보고 이 판독을 버립니다(교체·회수 안 함, OCR 원문='{_last_tank_ocr}').")
+    _dump_ocr_crop("tank_overflow", REGION_TANK_QTY, _last_tank_ocr)
+    return None
 
 
 def _est_base(qty, minsec):
@@ -3909,6 +4106,8 @@ class FishingWorker(threading.Thread):
 
         frozen_noted = False      # 261218a: '그림이 안 바뀐다' 안내를 이번 구간에 찍었는가
         stop_dumped = False       # 261218a: 이번 정지 구간의 팝업 자리 그림을 남겼는가
+        away = False              # 261229b: 낚시 화면이 아닌 다른 콘텐츠를 하는 중인가(마지막으로 보인 화면 기준)
+        away_t = None             # 그 구간이 시작된 시각(monotonic) — 이 동안은 자동 회수 카운트를 멈춘다
 
         while not self.stop_event.is_set():
             _ensure_watch_capture()
@@ -3926,11 +4125,32 @@ class FishingWorker(threading.Thread):
                 print(f"[{time.strftime('%H:%M:%S')}] [화면] 게임 화면 그림이 다시 옵니다 — 판독을 이어 갑니다.")
                 frozen_noted = False
 
-            qty = None if frozen else read_tank_quantity()
+            qty = None if frozen else _drop_overflow_misread(read_tank_quantity())
+            # 261229b: 다른 콘텐츠를 하는 동안은 낚시가 돌지 않으므로 자동 회수 카운트를 멈춘다(사용자). 낚시 루틴은
+            # 멈추지 않고 화면만 계속 지켜본다. 최소화(그림이 안 옴)는 마지막 화면이 낚시였으면 그대로 센다.
+            if qty is not None:
+                away = False
+            else:
+                panel = fishing_panel_visible()
+                if panel is not None:         # 모르면 직전 판단 유지
+                    away = not panel
+            if away and away_t is None:
+                away_t = time.monotonic()
+                print(f"[{time.strftime('%H:%M:%S')}] [화면] 낚시 화면이 아닙니다(다른 콘텐츠) — "
+                      f"자동 회수 카운트를 멈추고 낚시 화면으로 돌아오기를 기다립니다.")
+            elif not away and away_t is not None:
+                gone = time.monotonic() - away_t
+                if est is not None:
+                    est["t"] += gone
+                if est_retry_at is not None:
+                    est_retry_at += gone
+                away_t, est_noted = None, False
+                print(f"[{time.strftime('%H:%M:%S')}] [화면] 낚시 화면으로 돌아왔습니다({_fmt_dur(gone)} 만에) — "
+                      f"감시와 카운트를 이어 갑니다.")
             # 기록 + 방송(성공=(cur,mx)/실패=None). 사이클마다 나가므로 제어
             # 측·휴대폰은 요청 없이도 현재 수량을 계속 받는다(note_tank_qty 참고).
             note_tank_qty(qty)
-            minsec = None if frozen else read_min_gain_time()
+            minsec = None if frozen or away else read_min_gain_time()
 
             # '1초'는 낚싯대 만료 신호지만 **'11초'의 오인식일 수도** 있다
             # (실측 사례는 read_max_gain_time 참고). 만료면 최대 획득 시간도
@@ -4000,20 +4220,10 @@ class FishingWorker(threading.Thread):
                 # 조건 자체는 ①과 같은 논리로 정당하다: **초과 상태에선 낚시가
                 # 걸리지 않으므로 버튼은 '낚시 시작'이어야 한다.** 낚시가 잘
                 # 돌고 있다면 그 판독은 오인식이다.
-                # 초과가 진짜인데 버튼을 못 읽어 여기서 막혀도 갇히지 않는다 —
-                # 초과는 회수 조건(`cur+5>=mx`)의 부분집합이라 아래 회수 분기가
-                # 받아 살림망을 비운다.
-                rod_overflow = False
-                if qty[0] > qty[1]:
-                    if is_fishing_active() is False:
-                        rod_overflow = True
-                    else:
-                        print(f"[{now}] 살림망이 최대치를 넘은 것처럼 읽혔지만"
-                              f"({qty[0]}/{qty[1]}) 낚시가 멈춘 상태가 아닙니다 —"
-                              f" 오인식으로 보고 교체하지 않습니다"
-                              f" (OCR 원문='{_last_tank_ocr}').")
-                        _dump_ocr_crop("tank_overflow", REGION_TANK_QTY,
-                                       _last_tank_ocr)
+                # 낚시가 진행 중인데 초과로 읽힌 값은 위 _drop_overflow_misread 가 이미 버렸다(261229a).
+                # 여기 남는 초과는 '낚시 시작'(진짜 초과) 아니면 버튼 판독 실패다 — 뒤쪽은 교체하지
+                # 않고, 초과가 회수 조건의 부분집합이라 아래 회수 분기가 받아 살림망을 비운다.
+                rod_overflow = qty[0] > qty[1] and is_fishing_active() is False
 
                 if self.rod_swap and (rod_expired or rod_overflow):
                     run_rod_swap_routine("낚싯대 기간 만료(획득 시간 1초/1초)"
@@ -4070,7 +4280,9 @@ class FishingWorker(threading.Thread):
             else:
                 fail_streak += 1
                 set_status("parsefail")
-                if frozen:
+                if away:
+                    pass                      # 들어올 때 한 번 알렸다 — 사이클마다 찍지 않는다
+                elif frozen:
                     print(f"[{now}] 수량 판독 건너뜀({fail_streak}) — 게임 화면 그림이 {age:.0f}초째 그대로")
                 else:
                     print(f"[{now}] 수량 파싱 실패({fail_streak}) — "
@@ -4089,7 +4301,9 @@ class FishingWorker(threading.Thread):
                 # 기준으로 (회수 조건 − 그때 수량) × 최소 획득 시간 뒤에 회수한다. 회수 루틴은
                 # bring_game_to_front 로 최소화된 창도 되살려 앞으로 부른다.
                 ms = (est.get("minsec") if est else None) or est_minsec
-                if est is None or not ms:
+                if away:
+                    pass                      # 다른 콘텐츠 중 — 세지도, 회수하지도 않는다
+                elif est is None or not ms:
                     if not est_noted:
                         print(f"[{now}] 자동 회수 예정 없음 — "
                               + ("이번 실행에서 살림망을 읽은 적이 없습니다" if est is None
@@ -5344,7 +5558,7 @@ class DomimanApp:
                 bring_game_to_front(GAME_KEYWORD)
                 _ensure_watch_capture()
                 abort_sleep(3.0)        # 창이 떠 숫자가 렌더될 시간
-                qty = read_tank_quantity()
+                qty = _drop_overflow_misread(read_tank_quantity())
                 note_tank_qty(qty)      # 기록 + 방송(감시 루프와 같은 통로)
                 _report(qty)            # 결과 먼저 알림(원격 N 응답을 빠르게)
                 # 낚시 상태 확인 후 '낚시 시작'(대기 중)이면 눌러서 재개.
